@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: pumpfunbot
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: 20
+      - key: PAPER_STARTING_SOL
+        value: 10
