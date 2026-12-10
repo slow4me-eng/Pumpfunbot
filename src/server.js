@@ -1,0 +1,195 @@
+import 'dotenv/config';
+import express from 'express';
+import WebSocket from 'ws';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const app = express();
+app.use(express.json({ limit: '32kb' }));
+app.use(express.static(path.join(__dirname, '..', 'public')));
+
+const PORT = Number(process.env.PORT || 10000);
+const MAX_TOKENS = Math.max(50, Math.min(1000, Number(process.env.MAX_TOKENS || 250)));
+const STARTING_SOL = Math.max(0.1, Number(process.env.PAPER_STARTING_SOL || 10));
+
+const state = {
+  connected: false,
+  source: 'PumpPortal',
+  lastMessageAt: null,
+  startedAt: new Date().toISOString(),
+  tokens: new Map(),
+  trades: [],
+  events: [],
+  paper: { startingSol: STARTING_SOL, cashSol: STARTING_SOL, realizedPnlSol: 0, positions: {} },
+  feedStatus: 'starting',
+  errors: []
+};
+
+function logEvent(type, message, data = {}) {
+  state.events.unshift({ id: crypto.randomUUID(), at: new Date().toISOString(), type, message, data });
+  state.events = state.events.slice(0, 100);
+}
+function num(v) { const n = Number(v); return Number.isFinite(n) ? n : null; }
+function cleanToken(raw) {
+  const mint = raw.mint || raw.mintAddress || raw.tokenAddress || raw.address;
+  if (!mint || typeof mint !== 'string') return null;
+  return {
+    mint,
+    name: String(raw.name || raw.symbol || 'Unknown').slice(0, 80),
+    symbol: String(raw.symbol || '').slice(0, 20),
+    uri: raw.uri || null,
+    marketCapSol: num(raw.marketCapSol ?? raw.market_cap_sol),
+    virtualSolReserves: num(raw.vSolInBondingCurve ?? raw.virtualSolReserves),
+    virtualTokenReserves: num(raw.vTokensInBondingCurve ?? raw.virtualTokenReserves),
+    creator: raw.traderPublicKey || raw.creator || null,
+    createdAt: new Date().toISOString(),
+    lastTradeAt: null,
+    buyCount: 0,
+    sellCount: 0,
+    volumeSol: 0,
+    lastPriceSol: null,
+    source: 'PumpPortal'
+  };
+}
+function scoreToken(t) {
+  let score = 0;
+  const reasons = [];
+  if (t.buyCount >= 3) { score += 15; reasons.push('early buy activity'); }
+  if (t.buyCount > t.sellCount * 1.5) { score += 20; reasons.push('buys exceed sells'); }
+  if (t.volumeSol >= 1) { score += 15; reasons.push('volume observed'); }
+  if (t.volumeSol >= 5) { score += 10; reasons.push('higher observed volume'); }
+  if (t.marketCapSol && t.marketCapSol > 0) { score += 10; reasons.push('market cap available'); }
+  if (t.creator) { score += 5; reasons.push('creator identified'); }
+  if (t.sellCount > t.buyCount) score -= 20;
+  return { score: Math.max(0, Math.min(100, score)), reasons };
+}
+function upsertToken(raw, type = 'new') {
+  const token = cleanToken(raw);
+  if (!token) return;
+  const prior = state.tokens.get(token.mint);
+  const merged = prior ? { ...prior, ...Object.fromEntries(Object.entries(token).filter(([,v]) => v !== null && v !== undefined)) } : token;
+  if (type === 'trade') {
+    const isBuy = String(raw.txType || raw.side || '').toLowerCase() === 'buy';
+    const isSell = String(raw.txType || raw.side || '').toLowerCase() === 'sell';
+    if (isBuy) merged.buyCount++;
+    if (isSell) merged.sellCount++;
+    merged.volumeSol += num(raw.solAmount) || num(raw.amountSol) || 0;
+    merged.lastTradeAt = new Date().toISOString();
+    merged.lastPriceSol = num(raw.priceSol) || merged.lastPriceSol;
+  }
+  const analysis = scoreToken(merged);
+  merged.score = analysis.score;
+  merged.reasons = analysis.reasons;
+  merged.updatedAt = new Date().toISOString();
+  state.tokens.set(merged.mint, merged);
+  if (state.tokens.size > MAX_TOKENS) {
+    const oldest = [...state.tokens.values()].sort((a,b) => a.updatedAt.localeCompare(b.updatedAt))[0];
+    if (oldest) state.tokens.delete(oldest.mint);
+  }
+  return merged;
+}
+function startPumpPortal() {
+  const key = process.env.PUMPPORTAL_API_KEY;
+  const url = key
+    ? `wss://pumpportal.fun/api/data?api-key=${encodeURIComponent(key)}`
+    : 'wss://pumpportal.fun/api/data';
+  let ws;
+  let retry = 2000;
+  const connect = () => {
+    state.feedStatus = 'connecting';
+    ws = new WebSocket(url);
+    ws.on('open', () => {
+      retry = 2000;
+      state.connected = true;
+      state.feedStatus = 'live';
+      ws.send(JSON.stringify({ method: 'subscribeNewToken' }));
+      ws.send(JSON.stringify({ method: 'subscribeMigration' }));
+      logEvent('connection', 'Connected to PumpPortal live feed');
+    });
+    ws.on('message', buffer => {
+      state.lastMessageAt = new Date().toISOString();
+      let msg;
+      try { msg = JSON.parse(buffer.toString()); } catch { return; }
+      const mint = msg.mint || msg.tokenAddress;
+      if (mint) {
+        const isTrade = Boolean(msg.txType || msg.side);
+        const t = upsertToken(msg, isTrade ? 'trade' : 'new');
+        if (t && !isTrade) logEvent('token', `New token detected: ${t.name}`, { mint: t.mint });
+      } else if (msg.message || msg.error) {
+        logEvent('feed_notice', String(msg.message || msg.error).slice(0, 200));
+      }
+    });
+    ws.on('close', () => {
+      state.connected = false;
+      state.feedStatus = 'reconnecting';
+      setTimeout(connect, retry);
+      retry = Math.min(retry * 2, 30000);
+    });
+    ws.on('error', err => {
+      state.connected = false;
+      state.feedStatus = 'error';
+      state.errors.unshift({ at: new Date().toISOString(), message: err.message });
+      state.errors = state.errors.slice(0, 20);
+      try { ws.close(); } catch {}
+    });
+  };
+  connect();
+}
+startPumpPortal();
+
+app.get('/api/health', (_req,res) => res.json({ ok:true, service:'pumpfunbot', feed:state.feedStatus, uptimeSeconds:Math.floor(process.uptime()) }));
+app.get('/api/status', (_req,res) => res.json({
+  connected:state.connected, feedStatus:state.feedStatus, lastMessageAt:state.lastMessageAt,
+  startedAt:state.startedAt, tokenCount:state.tokens.size, mode:'paper',
+  paper:{ cashSol:state.paper.cashSol, realizedPnlSol:state.paper.realizedPnlSol, openPositions:Object.keys(state.paper.positions).length }
+}));
+app.get('/api/tokens', (req,res) => {
+  const q = String(req.query.q || '').toLowerCase();
+  const minScore = Math.max(0, Math.min(100, Number(req.query.minScore || 0)));
+  const items = [...state.tokens.values()]
+    .filter(t => t.score >= minScore && (!q || t.name.toLowerCase().includes(q) || t.mint.toLowerCase().includes(q)))
+    .sort((a,b) => b.score - a.score || b.updatedAt.localeCompare(a.updatedAt));
+  res.json({ items, total:items.length });
+});
+app.get('/api/events', (_req,res) => res.json({ items:state.events }));
+app.get('/api/paper', (_req,res) => res.json(state.paper));
+app.post('/api/paper/buy', (req,res) => {
+  const { mint, amountSol } = req.body || {};
+  const amount = Number(amountSol);
+  const token = state.tokens.get(String(mint || ''));
+  if (!token) return res.status(404).json({ error:'Token not found in current feed' });
+  if (!Number.isFinite(amount) || amount <= 0 || amount > state.paper.cashSol) return res.status(400).json({ error:'Invalid amount or insufficient paper SOL' });
+  const price = token.lastPriceSol || (token.marketCapSol ? token.marketCapSol / 1_000_000_000 : null);
+  if (!price || price <= 0) return res.status(400).json({ error:'No reliable price available yet; cannot simulate this trade' });
+  const p = state.paper.positions[mint] || { mint, name:token.name, quantity:0, costSol:0 };
+  const quantity = amount / price;
+  p.quantity += quantity; p.costSol += amount;
+  state.paper.positions[mint] = p; state.paper.cashSol -= amount;
+  state.trades.unshift({ id:crypto.randomUUID(), side:'BUY', mint, name:token.name, amountSol:amount, priceSol:price, at:new Date().toISOString(), mode:'paper' });
+  logEvent('paper_trade', `Paper buy: ${token.name}`, { mint, amountSol:amount });
+  res.json({ ok:true, paper:state.paper });
+});
+app.post('/api/paper/sell', (req,res) => {
+  const { mint, percent = 100 } = req.body || {};
+  const p = state.paper.positions[String(mint || '')];
+  const token = state.tokens.get(String(mint || ''));
+  if (!p || !token) return res.status(404).json({ error:'Position or live token not found' });
+  const pct = Number(percent);
+  if (!Number.isFinite(pct) || pct <= 0 || pct > 100) return res.status(400).json({ error:'Percent must be between 0 and 100' });
+  const price = token.lastPriceSol;
+  if (!price || price <= 0) return res.status(400).json({ error:'No live trade price available; cannot simulate sale' });
+  const qty = p.quantity * pct / 100;
+  const proceeds = qty * price;
+  const cost = p.costSol * pct / 100;
+  p.quantity -= qty; p.costSol -= cost;
+  state.paper.cashSol += proceeds;
+  state.paper.realizedPnlSol += proceeds - cost;
+  if (p.quantity <= 1e-12) delete state.paper.positions[mint];
+  state.trades.unshift({ id:crypto.randomUUID(), side:'SELL', mint, name:p.name, amountSol:proceeds, priceSol:price, pnlSol:proceeds-cost, at:new Date().toISOString(), mode:'paper' });
+  logEvent('paper_trade', `Paper sell: ${p.name}`, { mint, proceeds, pnlSol:proceeds-cost });
+  res.json({ ok:true, paper:state.paper });
+});
+app.get('/api/trades', (_req,res) => res.json({ items:state.trades.slice(0,100) }));
+app.get('*', (_req,res) => res.sendFile(path.join(__dirname, '..', 'public', 'index.html')));
+app.listen(PORT, () => console.log(`Pumpfunbot listening on ${PORT}`));
