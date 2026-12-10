@@ -13,6 +13,9 @@ const PORT = Number(process.env.PORT || 10000);
 const MAX_TOKENS = Math.max(50, Math.min(1000, Number(process.env.MAX_TOKENS || 250)));
 const STARTING_SOL = Math.max(0.1, Number(process.env.PAPER_STARTING_SOL || 10));
 
+const watchedMints = new Set();
+const MAX_WATCHED_MINTS = 100;
+
 const state = {
   connected: false,
   source: 'PumpPortal',
@@ -23,7 +26,8 @@ const state = {
   events: [],
   paper: { startingSol: STARTING_SOL, cashSol: STARTING_SOL, realizedPnlSol: 0, positions: {} },
   feedStatus: 'starting',
-  errors: []
+  errors: [],
+  migratedCount: 0
 };
 
 function logEvent(type, message, data = {}) {
@@ -76,7 +80,9 @@ function upsertToken(raw, type = 'new') {
     if (isSell) merged.sellCount++;
     merged.volumeSol += num(raw.solAmount) || num(raw.amountSol) || 0;
     merged.lastTradeAt = new Date().toISOString();
-    merged.lastPriceSol = num(raw.priceSol) || merged.lastPriceSol;
+    const solAmount = num(raw.solAmount);
+    const tokenAmount = num(raw.tokenAmount);
+    merged.lastPriceSol = num(raw.priceSol) || (solAmount > 0 && tokenAmount > 0 ? solAmount / tokenAmount : null) || merged.lastPriceSol;
   }
   const analysis = scoreToken(merged);
   merged.score = analysis.score;
@@ -86,6 +92,15 @@ function upsertToken(raw, type = 'new') {
   if (state.tokens.size > MAX_TOKENS) {
     const oldest = [...state.tokens.values()].sort((a,b) => a.updatedAt.localeCompare(b.updatedAt))[0];
     if (oldest) state.tokens.delete(oldest.mint);
+  }
+  if (type === 'new' && state.connected && process.env.PUMPPORTAL_API_KEY && watchedMints.size < MAX_WATCHED_MINTS && !watchedMints.has(merged.mint)) {
+    try {
+      const socket = globalThis.__pumpPortalSocket;
+      if (socket?.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ method: 'subscribeTokenTrade', keys: [merged.mint] }));
+        watchedMints.add(merged.mint);
+      }
+    } catch (err) { logEvent('subscription_error', 'Could not subscribe to token trades', { message: err.message }); }
   }
   return merged;
 }
@@ -99,12 +114,14 @@ function startPumpPortal() {
   const connect = () => {
     state.feedStatus = 'connecting';
     ws = new WebSocket(url);
+    globalThis.__pumpPortalSocket = ws;
     ws.on('open', () => {
       retry = 2000;
       state.connected = true;
       state.feedStatus = 'live';
       ws.send(JSON.stringify({ method: 'subscribeNewToken' }));
       ws.send(JSON.stringify({ method: 'subscribeMigration' }));
+      if (!key) logEvent('notice', 'New-token and migration streams active; trade streams require a PumpPortal API key and funded linked wallet.');
       logEvent('connection', 'Connected to PumpPortal live feed');
     });
     ws.on('message', buffer => {
@@ -114,8 +131,10 @@ function startPumpPortal() {
       const mint = msg.mint || msg.tokenAddress;
       if (mint) {
         const isTrade = Boolean(msg.txType || msg.side);
+        const isMigration = String(msg.txType || '').toLowerCase().includes('migration') || Boolean(msg.pool);
         const t = upsertToken(msg, isTrade ? 'trade' : 'new');
-        if (t && !isTrade) logEvent('token', `New token detected: ${t.name}`, { mint: t.mint });
+        if (t && isMigration) { state.migratedCount++; logEvent('migration', `Pump.fun migration detected: ${t.name}`, { mint: t.mint }); }
+        else if (t && !isTrade) logEvent('token', `New token detected: ${t.name}`, { mint: t.mint });
       } else if (msg.message || msg.error) {
         logEvent('feed_notice', String(msg.message || msg.error).slice(0, 200));
       }
@@ -141,6 +160,7 @@ startPumpPortal();
 app.get('/api/health', (_req,res) => res.json({ ok:true, service:'pumpfunbot', feed:state.feedStatus, uptimeSeconds:Math.floor(process.uptime()) }));
 app.get('/api/status', (_req,res) => res.json({
   connected:state.connected, feedStatus:state.feedStatus, lastMessageAt:state.lastMessageAt,
+  tradeStreamEnabled:Boolean(process.env.PUMPPORTAL_API_KEY), aiProviders:{openai:Boolean(process.env.OPENAI_API_KEY),gemini:Boolean(process.env.GEMINI_API_KEY)}, migratedCount:state.migratedCount, watchedMints:watchedMints.size,
   startedAt:state.startedAt, tokenCount:state.tokens.size, mode:'paper',
   paper:{ cashSol:state.paper.cashSol, realizedPnlSol:state.paper.realizedPnlSol, openPositions:Object.keys(state.paper.positions).length }
 }));
