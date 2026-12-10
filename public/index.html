@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pumpfunbot - Crypto Intelligence</title>
+<style>
+:root{color-scheme:dark;--bg:#080d18;--panel:#101a2b;--panel2:#142139;--line:#22334d;--muted:#91a2bc;--text:#eef5ff;--cyan:#51d8ff;--green:#42d69b;--red:#ff6b7a;--amber:#f6c66a}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 70% -20%,#12325a 0,transparent 45%),var(--bg);color:var(--text);font:14px/1.5 Inter,system-ui,Arial,sans-serif}
+header{height:72px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 28px;background:#080d18dd;position:sticky;top:0;z-index:2;backdrop-filter:blur(16px)}
+.brand{display:flex;gap:12px;align-items:center;font-weight:800;font-size:18px;letter-spacing:.3px}.logo{width:36px;height:36px;border-radius:11px;background:linear-gradient(135deg,#3b8cff,#55e2ff);display:grid;place-items:center;color:#061323;font-weight:900}.status{display:flex;align-items:center;gap:8px;color:var(--muted)}.dot{width:8px;height:8px;border-radius:50%;background:var(--amber)}.dot.live{background:var(--green);box-shadow:0 0 12px var(--green)}
+main{max-width:1400px;margin:auto;padding:28px}.eyebrow{color:var(--cyan);font-size:11px;font-weight:800;letter-spacing:1.6px;text-transform:uppercase}h1{font-size:28px;margin:5px 0 3px}p.sub{color:var(--muted);margin:0 0 22px}.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}.card{background:linear-gradient(145deg,var(--panel),#0d1625);border:1px solid var(--line);border-radius:16px;padding:17px;min-width:0}.metric-label{color:var(--muted);font-size:12px}.metric{font-size:25px;font-weight:750;margin-top:8px;letter-spacing:-.6px}.metric-note{font-size:11px;color:var(--muted);margin-top:4px}.section{margin-top:22px}.section-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;gap:10px}.section h2{font-size:16px;margin:0}.pill{font-size:11px;padding:4px 9px;border-radius:20px;background:#16334b;color:var(--cyan);font-weight:700}.layout{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(270px,.8fr);gap:16px}.table-wrap{overflow:auto}table{border-collapse:collapse;width:100%;min-width:650px}th{text-align:left;color:var(--muted);font-size:11px;font-weight:600;padding:11px;border-bottom:1px solid var(--line)}td{padding:12px 11px;border-bottom:1px solid #1b2a40;font-size:12px}tr:last-child td{border:0}.token{font-weight:700}.muted{color:var(--muted)}.score{font-weight:800;color:var(--amber)}.score.high{color:var(--green)}.feed{display:flex;flex-direction:column;gap:10px}.event{padding:10px 0;border-bottom:1px solid #1b2a40}.event:last-child{border:0}.event b{font-size:12px}.event small{display:block;color:var(--muted);font-size:10px;margin-top:3px}.empty{padding:28px;text-align:center;color:var(--muted)}.toolbar{display:flex;gap:8px;align-items:center}input,button{background:#0b1423;border:1px solid var(--line);border-radius:9px;color:var(--text);padding:9px 11px;font:inherit}input{width:180px}button{cursor:pointer}button:hover{border-color:var(--cyan)}.warning{border:1px solid #68532c;background:#211b11;color:#f2d18a;border-radius:12px;padding:12px 14px;margin-top:18px;font-size:12px}.footer{color:#6e809b;text-align:center;font-size:11px;margin:24px 0 6px}
+@media(max-width:850px){main{padding:18px}.grid{grid-template-columns:repeat(2,1fr)}.layout{grid-template-columns:1fr}header{padding:0 18px}}@media(max-width:480px){.grid{gap:9px}.card{padding:13px}.metric{font-size:21px}h1{font-size:23px}.status span.label{display:none}.toolbar input{width:130px}}
+</style></head>
+<body>
+<header><div class="brand"><div class="logo">P</div><div>PUMPFUNBOT <span class="muted" style="font-size:10px;font-weight:600">/ INTELLIGENCE</span></div></div><div class="status"><i class="dot" id="dot"></i><span id="feedLabel" class="label">Connecting feed</span><span class="pill">PAPER MODE</span></div></header>
+<main>
+<div class="eyebrow">Solana launch intelligence</div><h1>Market overview</h1><p class="sub">Live Pump.fun discovery, risk signals and simulated portfolio performance.</p>
+<div class="grid">
+<div class="card"><div class="metric-label">Feed status</div><div class="metric" id="feedMetric">--</div><div class="metric-note">PumpPortal websocket</div></div>
+<div class="card"><div class="metric-label">Tokens detected</div><div class="metric" id="tokenCount">0</div><div class="metric-note">Current session</div></div>
+<div class="card"><div class="metric-label">Paper cash</div><div class="metric" id="cash">10.0000 SOL</div><div class="metric-note">Simulated balance only</div></div>
+<div class="card"><div class="metric-label">Realized P&L</div><div class="metric" id="pnl">0.0000 SOL</div><div class="metric-note">After simulated trades</div></div>
+</div>
+<div class="layout section">
+<section class="card"><div class="section-head"><h2>New token radar</h2><div class="toolbar"><input id="search" placeholder="Search name or mint"><span class="pill" id="rows">0 results</span></div></div><div class="table-wrap"><table><thead><tr><th>TOKEN</th><th>AI SIGNAL*</th><th>BUYS</th><th>SELLS</th><th>VOLUME</th><th>MARKET CAP</th></tr></thead><tbody id="tokens"><tr><td colspan="6" class="empty">Waiting for live token events…</td></tr></tbody></table></div></section>
+<aside class="card"><div class="section-head"><h2>Agent activity</h2><span class="pill">LIVE</span></div><div class="feed" id="events"><div class="empty">No events yet.</div></div></aside>
+</div>
+<div class="warning"><b>Simulation only.</b> This version does not connect a wallet, sign transactions, or place real trades. Signal scores are transparent prototype heuristics, not AI predictions or investment recommendations. Data availability depends on the configured feed provider.</div>
+<div class="footer">PUMPFUNBOT · Prototype 0.1.0 · Never share seed phrases or private keys.</div>
+</main>
+<script>
+const $=id=>document.getElementById(id);const fmt=(n,d=3)=>n==null?'—':Number(n).toFixed(d);
+function time(s){return s?new Date(s).toLocaleTimeString():''}
+async function refresh(){try{
+const [s,t,e,p]=await Promise.all(['/api/status','/api/tokens','/api/events','/api/paper'].map(u=>fetch(u).then(r=>r.json())));
+$('dot').className='dot '+(s.connected?'live':'');$('feedLabel').textContent=s.feedStatus;$('feedMetric').textContent=s.connected?'LIVE':s.feedStatus.toUpperCase();$('tokenCount').textContent=s.tokenCount;
+$('cash').textContent=fmt(p.cashSol,4)+' SOL';$('pnl').textContent=fmt(p.realizedPnlSol,4)+' SOL';$('pnl').style.color=p.realizedPnlSol>=0?'var(--green)':'var(--red)';
+const q=$('search').value.toLowerCase();const items=t.items.filter(x=>!q||x.name.toLowerCase().includes(q)||x.mint.toLowerCase().includes(q));$('rows').textContent=items.length+' results';
+$('tokens').innerHTML=items.length?items.slice(0,100).map(x=>'<tr><td><div class="token">'+esc(x.name)+' '+(x.symbol?'('+esc(x.symbol)+')':'')+'</div><div class="muted">'+esc(x.mint.slice(0,7)+'…'+x.mint.slice(-5))+'</div></td><td class="score '+(x.score>=50?'high':'')+'">'+x.score+'/100</td><td>'+x.buyCount+'</td><td>'+x.sellCount+'</td><td>'+fmt(x.volumeSol,2)+' SOL</td><td>'+fmt(x.marketCapSol,1)+' SOL</td></tr>').join(''):'<tr><td colspan="6" class="empty">No matching tokens yet.</td></tr>';
+$('events').innerHTML=e.items.slice(0,12).map(x=>'<div class="event"><b>'+esc(x.message)+'</b><small>'+time(x.at)+'</small></div>').join('')||'<div class="empty">No events yet.</div>';
+}catch(err){$('feedLabel').textContent='API reconnecting';}}
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+$('search').addEventListener('input',refresh);refresh();setInterval(refresh,3000);
+</script></body></html>
