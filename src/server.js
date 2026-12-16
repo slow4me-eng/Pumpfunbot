@@ -26,7 +26,7 @@ const state = {
   tokens: new Map(),
   trades: [],
   events: [],
-  paper: { startingSol: STARTING_SOL, cashSol: STARTING_SOL, realizedPnlSol: 0, positions: {}, auto: { enabled:false, tradeSizeSol:0.01, maxOpenPositions:100, takeProfitPct:20, stopLossPct:15, maxHoldMinutes:3, minSamples:1, minMomentumPct:0, minBuyPressure:0, minVolumeSol:0, lastEntryAtByMint:{}, activeStrategy:'Broad exploration: first reliable trade' } },
+  paper: { startingSol: STARTING_SOL, cashSol: STARTING_SOL, realizedPnlSol: 0, positions: {}, auto: { enabled:false, tradeSizeSol:0.01, maxOpenPositions:3, takeProfitPct:15, stopLossPct:10, maxHoldMinutes:5, minSamples:8, minMomentumPct:2, minBuyPressure:1.8, minVolumeSol:0.08, lastEntryAtByMint:{}, activeStrategy:'Selective momentum confirmation' } },
   feedStatus: 'starting',
   errors: [],
   migratedCount: 0,
@@ -102,14 +102,28 @@ function autoPaperEvaluate(token) {
     savePaper(state.paper).catch(err=>console.error('DB paper save failed:',err.message));
     return;
   }
-  // Exploration mode: sample every newly observed token once its first reliable trade price arrives.
-  // Never fabricate a price and never submit a real transaction.
+  // Selective paper entry: never buy merely because a token printed its first price.
+  // Require a sufficiently populated, time-spread sample and corroborating momentum,
+  // buy pressure and volume. This remains a research filter, not a claim of edge.
   if (!token.lastPriceSol || token.lastPriceSol <= 0) { state.autoEntrySkips.noPrice++; return; }
   if (Object.keys(state.paper.positions).length >= cfg.maxOpenPositions) { state.autoEntrySkips.capacity++; return; }
   if (state.paper.cashSol < cfg.tradeSizeSol) { state.autoEntrySkips.insufficientCash++; return; }
   if (cfg.lastEntryAtByMint?.[token.mint]) return;
+  const history=token.priceHistory||[];
+  const sample=history.slice(-12);
+  if(sample.length < cfg.minSamples) return;
+  const spanMs=Date.parse(sample.at(-1).at)-Date.parse(sample[0].at);
+  if(!Number.isFinite(spanMs)||spanMs<20000) return;
+  const startPrice=sample[0].priceSol;
+  const momentumPct=startPrice>0?(token.lastPriceSol/startPrice-1)*100:0;
+  const buys=sample.filter(x=>x.side==='buy').length;
+  const sells=sample.filter(x=>x.side==='sell').length;
+  const buyPressure=(buys+1)/(sells+1);
+  const volume=sample.reduce((n,x)=>n+(Number(x.solAmount)||0),0);
+  // Avoid chasing an already vertical move; demand measured buy pressure and actual flow.
+  if(momentumPct < cfg.minMomentumPct || momentumPct > 15 || buyPressure < cfg.minBuyPressure || volume < cfg.minVolumeSol) return;
   const qty=cfg.tradeSizeSol/token.lastPriceSol;
-  const strategy='Exploration: first reliable trade price';
+  const strategy='Selective momentum: '+momentumPct.toFixed(1)+'% / buy pressure '+buyPressure.toFixed(2);
   state.paper.positions[token.mint]={mint:token.mint,name:token.name,quantity:qty,costSol:cfg.tradeSizeSol,auto:true,entryPriceSol:token.lastPriceSol,openedAt:new Date().toISOString(),strategy};
   state.paper.cashSol-=cfg.tradeSizeSol;
   cfg.lastEntryAtByMint={...(cfg.lastEntryAtByMint||{}),[token.mint]:now};
@@ -284,7 +298,7 @@ app.post('/api/paper/auto', (req,res) => {
     }
     state.subscribedTokens = watchedMints.size;
   }
-  state.paper.auto={...state.paper.auto,enabled,tradeSizeSol:0.01,maxOpenPositions:100,takeProfitPct:20,stopLossPct:15,maxHoldMinutes:3,minSamples:1,minMomentumPct:0,minBuyPressure:0,minVolumeSol:0,activeStrategy:'Broad exploration: first reliable trade'};
+  state.paper.auto={...state.paper.auto,enabled,tradeSizeSol:0.01,maxOpenPositions:3,takeProfitPct:15,stopLossPct:10,maxHoldMinutes:5,minSamples:8,minMomentumPct:2,minBuyPressure:1.8,minVolumeSol:0.08,activeStrategy:'Selective momentum confirmation'};
   logEvent('auto_paper_config',enabled?'Broad exploration paper trading enabled':'Automatic paper trading paused');
   savePaper(state.paper).catch(err=>console.error('DB paper save failed:',err.message));
   res.json({ok:true,auto:state.paper.auto});
@@ -295,7 +309,7 @@ app.post('/api/paper/buy', (req,res) => {
   const token = state.tokens.get(String(mint || ''));
   if (!token) return res.status(404).json({ error:'Token not found in current feed' });
   if (!Number.isFinite(amount) || amount <= 0 || amount > state.paper.cashSol) return res.status(400).json({ error:'Invalid amount or insufficient paper SOL' });
-  const price = token.lastPriceSol || (token.marketCapSol ? token.marketCapSol / 1_000_000_000 : null);
+  const price = token.lastPriceSol;
   if (!price || price <= 0) return res.status(400).json({ error:'No reliable price available yet; cannot simulate this trade' });
   const p = state.paper.positions[mint] || { mint, name:token.name, quantity:0, costSol:0 };
   const quantity = amount / price;
