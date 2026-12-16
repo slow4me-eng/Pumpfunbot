@@ -161,7 +161,7 @@ function startPumpPortal() {
 }
 startPumpPortal();
 
-app.get('/api/health', (_req,res) => res.json({ ok:true, service:'pumpfunbot', feed:state.feedStatus, uptimeSeconds:Math.floor(process.uptime()) }));
+app.get('/api/health', (_req,res) => res.json({ ok:true, service:'pumpfunbot', feed:state.feedStatus, database:databaseStatus(), uptimeSeconds:Math.floor(process.uptime()) }));
 app.get('/api/status', (_req,res) => res.json({
   connected:state.connected, feedStatus:state.feedStatus, lastMessageAt:state.lastMessageAt, database:databaseStatus(),
   tradeStreamEnabled:Boolean(process.env.PUMPPORTAL_API_KEY), aiProviders:{openai:Boolean(process.env.OPENAI_API_KEY),gemini:Boolean(process.env.GEMINI_API_KEY)}, migratedCount:state.migratedCount, watchedMints:watchedMints.size,
@@ -225,6 +225,7 @@ app.post('/api/analysis/:mint', async (req,res) => {
   try {
     const onChain = await inspectOnChain(token.mint, token.creator);
     const analysis = await analyseToken(token, onChain);
+    if (!analysis.providers.some(p => p.analysis)) return res.status(503).json({ error:'No AI provider returned a valid analysis', providers:analysis.providers });
     token.onChain = onChain;
     token.aiAnalysis = analysis;
     token.aiScore = analysis.combinedScore;
@@ -234,7 +235,7 @@ app.post('/api/analysis/:mint', async (req,res) => {
     res.json({ token, onChain, analysis });
   } catch (error) { res.status(502).json({ error:'Analysis provider error', message:error.message }); }
 });
-app.get('/api/providers', (_req,res) => res.json({ openai:{configured:Boolean(process.env.OPENAI_API_KEY),model:process.env.OPENAI_MODEL||'gpt-4.1-mini'}, gemini:{configured:Boolean(process.env.GEMINI_API_KEY),model:process.env.GEMINI_MODEL||'gemini-2.5-flash'}, helius:{configured:Boolean(process.env.HELIUS_API_KEY)}, pumpportal:{configured:Boolean(process.env.PUMPPORTAL_API_KEY)} }));
+app.get('/api/providers', (_req,res) => res.json({ openai:{configured:Boolean(process.env.OPENAI_API_KEY),model:process.env.OPENAI_MODEL||'gpt-4.1-mini'}, gemini:{configured:Boolean(process.env.GEMINI_API_KEY),model:process.env.GEMINI_MODEL||'gemini-2.5-flash'}, helius:{configured:Boolean(process.env.HELIUS_API_KEY)}, pumpportal:{configured:true,apiKeyConfigured:Boolean(process.env.PUMPPORTAL_API_KEY),tradeStreamEnabled:Boolean(process.env.PUMPPORTAL_API_KEY)}, database:databaseStatus() }));
 app.get('*', (_req,res) => res.sendFile(path.join(__dirname, '..', 'public', 'index.html')));
 app.listen(PORT, () => console.log(`Pumpfunbot listening on ${PORT}`));
 initDatabase().then(async connected => {
