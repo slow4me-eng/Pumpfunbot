@@ -76,6 +76,7 @@ function upsertToken(raw, type = 'new') {
   if (!token) return;
   const prior = state.tokens.get(token.mint);
   const merged = prior ? { ...prior, ...Object.fromEntries(Object.entries(token).filter(([,v]) => v !== null && v !== undefined)) } : token;
+  merged.priceHistory = prior?.priceHistory || [];
   if (type === 'trade') {
     const isBuy = String(raw.txType || raw.side || '').toLowerCase() === 'buy';
     const isSell = String(raw.txType || raw.side || '').toLowerCase() === 'sell';
@@ -86,6 +87,11 @@ function upsertToken(raw, type = 'new') {
     const solAmount = num(raw.solAmount);
     const tokenAmount = num(raw.tokenAmount);
     merged.lastPriceSol = num(raw.priceSol) || (solAmount > 0 && tokenAmount > 0 ? solAmount / tokenAmount : null) || merged.lastPriceSol;
+    if (merged.lastPriceSol > 0) {
+      const last = merged.priceHistory[merged.priceHistory.length - 1];
+      if (!last || Date.now() - Date.parse(last.at) >= 1000) merged.priceHistory.push({ at:new Date().toISOString(), priceSol:merged.lastPriceSol, side:isBuy?'buy':isSell?'sell':'unknown', solAmount:solAmount||0 });
+      if (merged.priceHistory.length > 2000) merged.priceHistory = merged.priceHistory.slice(-2000);
+    }
   }
   const analysis = scoreToken(merged);
   merged.score = analysis.score;
@@ -219,6 +225,47 @@ app.post('/api/paper/sell', (req,res) => {
   res.json({ ok:true, paper:state.paper });
 });
 app.get('/api/trades', (_req,res) => res.json({ items:state.trades.slice(0,100) }));
+
+function simulateRule(tokens, rule) {
+  const trades=[];
+  for (const token of tokens) {
+    const h=token.priceHistory||[]; let entry=null;
+    for (let i=0;i<h.length;i++) {
+      const p=h[i].priceSol;
+      if (!Number.isFinite(p)||p<=0) continue;
+      const window=h.slice(Math.max(0,i-rule.lookback),i);
+      if (!entry && window.length>=rule.minSamples) {
+        const first=window[0].priceSol, change=first>0?(p/first-1):0;
+        const buys=window.filter(x=>x.side==='buy').length, sells=window.filter(x=>x.side==='sell').length;
+        const buyPressure=(buys+1)/(sells+1);
+        const volume=window.reduce((n,x)=>n+(x.solAmount||0),0);
+        if(change>=rule.momentum && buyPressure>=rule.buyPressure && volume>=rule.minVolume) entry={price:p,at:h[i].at,mint:token.mint};
+      } else if(entry) {
+        const ret=p/entry.price-1;
+        const age=Date.parse(h[i].at)-Date.parse(entry.at);
+        if(ret>=rule.takeProfit || ret<=-rule.stopLoss || age>=rule.maxHoldMs) {
+          trades.push({mint:entry.mint,returnPct:ret*100,entryAt:entry.at,exitAt:h[i].at,reason:ret>=rule.takeProfit?'take-profit':ret<=-rule.stopLoss?'stop-loss':'time-exit'}); entry=null;
+        }
+      }
+    }
+  }
+  const wins=trades.filter(t=>t.returnPct>0).length;
+  const avg=trades.length?trades.reduce((n,t)=>n+t.returnPct,0)/trades.length:0;
+  const compounded=trades.reduce((n,t)=>n*(1+t.returnPct/100),1)-1;
+  return {name:rule.name,completedTrades:trades.length,winRatePct:trades.length?wins/trades.length*100:null,averageReturnPct:trades.length?avg:null,compoundedReturnPct:trades.length?compounded*100:null,tradeSamples:trades.slice(-20),settings:rule};
+}
+const STRATEGIES=[
+ {name:'Early momentum + buy pressure',lookback:5,minSamples:3,momentum:0.08,buyPressure:1.8,minVolume:0.2,takeProfit:0.25,stopLoss:0.15,maxHoldMs:15*60*1000},
+ {name:'Volume expansion',lookback:8,minSamples:4,momentum:0.04,buyPressure:1.4,minVolume:0.8,takeProfit:0.2,stopLoss:0.12,maxHoldMs:20*60*1000},
+ {name:'Conservative trend confirmation',lookback:12,minSamples:6,momentum:0.12,buyPressure:2.2,minVolume:1,takeProfit:0.3,stopLoss:0.1,maxHoldMs:10*60*1000}
+];
+app.get('/api/lab', (_req,res) => {
+ const tokens=[...state.tokens.values()];
+ const samples=tokens.reduce((n,t)=>n+(t.priceHistory?.length||0),0);
+ const strategies=STRATEGIES.map(rule=>simulateRule(tokens,rule)).sort((a,b)=>(b.averageReturnPct??-Infinity)-(a.averageReturnPct??-Infinity));
+ res.json({mode:'paper-research',historicalBacktestAvailable:false,notice:'Forward-observed PumpPortal trade samples only. This is exploratory simulation, not proof of edge. No fees, slippage, latency, failed fills or survivorship bias adjustment.',tokensTracked:tokens.length,priceSamples:samples,strategies,updatedAt:new Date().toISOString()});
+});
+
 app.post('/api/analysis/:mint', async (req,res) => {
   const token = state.tokens.get(req.params.mint);
   if (!token) return res.status(404).json({ error:'Token not found in current feed or database' });
