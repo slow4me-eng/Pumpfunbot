@@ -305,28 +305,34 @@ function simulateRule(tokens, rule) {
       }
     }
   }
-  const wins=trades.filter(t=>t.returnPct>0).length;
-  const avg=trades.length?trades.reduce((n,t)=>n+t.returnPct,0)/trades.length:0;
-  const compounded=trades.reduce((n,t)=>n*(1+t.returnPct/100),1)-1;
-  return {name:rule.name,completedTrades:trades.length,winRatePct:trades.length?wins/trades.length*100:null,averageReturnPct:trades.length?avg:null,compoundedReturnPct:trades.length?compounded*100:null,tradeSamples:trades.slice(-20),settings:rule};
+  const frictionPct=2.0; // conservative combined fee/slippage assumption for paper research\n  for (const trade of trades) trade.netReturnPct=trade.returnPct-frictionPct;\n  const wins=trades.filter(t=>t.netReturnPct>0).length;
+  const avg=trades.length?trades.reduce((n,t)=>n+t.netReturnPct,0)/trades.length:0;
+  const compounded=trades.reduce((n,t)=>n*(1+t.netReturnPct/100),1)-1;
+  return {name:rule.name,completedTrades:trades.length,winRatePct:trades.length?wins/trades.length*100:null,averageReturnPct:trades.length?avg:null,compoundedReturnPct:trades.length?compounded*100:null,assumedFrictionPct:frictionPct,tradeSamples:trades.slice(-20),settings:rule};
 }
 const STRATEGIES=[
- {name:'Early momentum + buy pressure',lookback:5,minSamples:3,momentum:0.08,buyPressure:1.8,minVolume:0.2,takeProfit:0.25,stopLoss:0.15,maxHoldMs:15*60*1000},
- {name:'Volume expansion',lookback:8,minSamples:4,momentum:0.04,buyPressure:1.4,minVolume:0.8,takeProfit:0.2,stopLoss:0.12,maxHoldMs:20*60*1000},
- {name:'Conservative trend confirmation',lookback:12,minSamples:6,momentum:0.12,buyPressure:2.2,minVolume:1,takeProfit:0.3,stopLoss:0.1,maxHoldMs:10*60*1000}
+ {name:'Fast momentum 1m',lookback:5,minSamples:3,momentum:0.01,buyPressure:1.0,minVolume:0.03,takeProfit:0.12,stopLoss:0.08,maxHoldMs:5*60*1000},
+ {name:'Fast momentum 3m',lookback:8,minSamples:4,momentum:0.02,buyPressure:1.2,minVolume:0.05,takeProfit:0.15,stopLoss:0.09,maxHoldMs:3*60*1000},
+ {name:'Buy-pressure burst',lookback:8,minSamples:4,momentum:0.005,buyPressure:1.8,minVolume:0.05,takeProfit:0.12,stopLoss:0.08,maxHoldMs:5*60*1000},
+ {name:'Volume expansion',lookback:12,minSamples:5,momentum:0.02,buyPressure:1.4,minVolume:0.2,takeProfit:0.18,stopLoss:0.1,maxHoldMs:8*60*1000},
+ {name:'Breakout confirmation',lookback:15,minSamples:6,momentum:0.05,buyPressure:1.5,minVolume:0.15,takeProfit:0.2,stopLoss:0.1,maxHoldMs:10*60*1000},
+ {name:'Conservative trend',lookback:20,minSamples:8,momentum:0.08,buyPressure:2,minVolume:0.3,takeProfit:0.25,stopLoss:0.1,maxHoldMs:10*60*1000},
+ {name:'Early reversal',lookback:8,minSamples:4,momentum:0.005,buyPressure:1.3,minVolume:0.08,takeProfit:0.1,stopLoss:0.07,maxHoldMs:3*60*1000},
+ {name:'High-volume continuation',lookback:20,minSamples:8,momentum:0.04,buyPressure:1.7,minVolume:0.5,takeProfit:0.2,stopLoss:0.12,maxHoldMs:15*60*1000},
+ {name:'Tight risk momentum',lookback:10,minSamples:5,momentum:0.015,buyPressure:1.3,minVolume:0.05,takeProfit:0.1,stopLoss:0.06,maxHoldMs:4*60*1000}
 ];
 const researchState={lastRunAt:null,nextRunAt:null,runs:0,status:'waiting for samples',candidate:null,consistentlyWinning:false};
 function runStrategyResearch(){
   const tokens=[...state.tokens.values()];
   const ranked=STRATEGIES.map(rule=>simulateRule(tokens,rule)).sort((a,b)=>(b.averageReturnPct??-Infinity)-(a.averageReturnPct??-Infinity));
   researchState.lastRunAt=new Date().toISOString(); researchState.nextRunAt=new Date(Date.now()+4*60*1000).toISOString(); researchState.runs++;
-  const best=ranked.find(x=>x.completedTrades>=30 && x.winRatePct>=60 && x.averageReturnPct>0.5);
+  const best=ranked.find(x=>x.completedTrades>=100 && x.winRatePct>=60 && x.averageReturnPct>1.5);
   if(best){
     const r=best.settings;
-    state.paper.auto={...state.paper.auto,activeStrategy:best.name,minSamples:r.minSamples,minMomentumPct:r.momentum*100,minBuyPressure:r.buyPressure,minVolumeSol:r.minVolume,takeProfitPct:r.takeProfit*100,stopLossPct:r.stopLoss*100,maxHoldMinutes:r.maxHoldMs/60000};
+    // Candidate remains research-only until independently validated.
     researchState.candidate={name:best.name,completedTrades:best.completedTrades,winRatePct:best.winRatePct,averageReturnPct:best.averageReturnPct};
-    researchState.status='candidate found; requires forward validation';
-    researchState.consistentlyWinning=false;
+    researchState.status='candidate found; requires out-of-sample forward validation';
+    researchState.consistentlyWinning=false;\n    // Do not silently change live paper execution rules; candidate is reported for explicit review.
     logEvent('strategy_candidate','Research found a promising paper candidate: '+best.name,researchState.candidate);
     savePaper(state.paper).catch(err=>console.error('DB paper save failed:',err.message));
   } else {
@@ -340,7 +346,7 @@ app.get('/api/lab', (_req,res) => {
  const tokens=[...state.tokens.values()];
  const samples=tokens.reduce((n,t)=>n+(t.priceHistory?.length||0),0);
  const strategies=STRATEGIES.map(rule=>simulateRule(tokens,rule)).sort((a,b)=>(b.averageReturnPct??-Infinity)-(a.averageReturnPct??-Infinity));
- res.json({mode:'paper-research',research:researchState,autoSettings:state.paper.auto,historicalBacktestAvailable:false,notice:'Forward-observed PumpPortal trade samples only. This is exploratory simulation, not proof of edge. No fees, slippage, latency, failed fills or survivorship bias adjustment.',tokensTracked:tokens.length,priceSamples:samples,strategies,updatedAt:new Date().toISOString()});
+ res.json({mode:'paper-research',research:researchState,autoSettings:state.paper.auto,historicalBacktestAvailable:false,notice:'Nine rule variants run every four minutes on forward-observed samples. Returns subtract an assumed 2% combined fee/slippage. This is exploratory, not proof of edge; latency, failed fills and survivorship bias remain.',tokensTracked:tokens.length,priceSamples:samples,strategies,updatedAt:new Date().toISOString()});
 });
 
 app.post('/api/analysis/:mint', async (req,res) => {
