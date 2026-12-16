@@ -26,7 +26,7 @@ const state = {
   tokens: new Map(),
   trades: [],
   events: [],
-  paper: { startingSol: STARTING_SOL, cashSol: STARTING_SOL, realizedPnlSol: 0, positions: {}, auto: { enabled:false, tradeSizeSol:0.25, maxOpenPositions:3, takeProfitPct:25, stopLossPct:12, maxHoldMinutes:20, minSamples:5, minMomentumPct:5, minBuyPressure:1.5, minVolumeSol:0.3 } },
+  paper: { startingSol: STARTING_SOL, cashSol: STARTING_SOL, realizedPnlSol: 0, positions: {}, auto: { enabled:false, tradeSizeSol:0.05, maxOpenPositions:10, takeProfitPct:12, stopLossPct:8, maxHoldMinutes:5, minSamples:3, minMomentumPct:1, minBuyPressure:1, minVolumeSol:0.03, lastEntryAtByMint:{}, activeStrategy:'Exploration: momentum + buy pressure' } },
   feedStatus: 'starting',
   errors: [],
   migratedCount: 0
@@ -87,14 +87,15 @@ function autoPaperEvaluate(token) {
     state.paper.cashSol += proceeds;
     state.paper.realizedPnlSol += pnl;
     delete state.paper.positions[token.mint];
-    const trade = { id:crypto.randomUUID(),side:'SELL',mint:token.mint,name:token.name,amountSol:proceeds,priceSol:token.lastPriceSol,pnlSol:pnl,reason,at:new Date().toISOString(),mode:'paper-auto' };
+    const trade = { id:crypto.randomUUID(),side:'SELL',mint:token.mint,name:token.name,amountSol:proceeds,priceSol:token.lastPriceSol,pnlSol:pnl,reason,at:new Date().toISOString(),mode:'paper-auto',strategy:pos.strategy };
     state.trades.unshift(trade); state.trades=state.trades.slice(0,500);
-    logEvent('auto_paper_sell', 'Automated paper exit: '+token.name, {mint:token.mint,pnlSol:pnl,reason});
+    logEvent('auto_paper_sell', 'Automated paper exit: '+token.name, {mint:token.mint,pnlSol:pnl,reason,strategy:pos.strategy});
     saveTrade(trade).catch(err=>console.error('DB trade save failed:',err.message));
     savePaper(state.paper).catch(err=>console.error('DB paper save failed:',err.message));
     return;
   }
   if (Object.keys(state.paper.positions).length >= cfg.maxOpenPositions || state.paper.cashSol < cfg.tradeSizeSol) return;
+  if (now - (cfg.lastEntryAtByMint?.[token.mint] || 0) < 10*60*1000) return;
   const h=token.priceHistory||[];
   if (h.length < cfg.minSamples) return;
   const recent=h.slice(-cfg.minSamples);
@@ -105,13 +106,15 @@ function autoPaperEvaluate(token) {
   const sells=recent.filter(x=>x.side==='sell').length;
   const pressure=(buys+1)/(sells+1);
   const volume=recent.reduce((n,x)=>n+(x.solAmount||0),0);
-  if (momentum < cfg.minMomentumPct || pressure < cfg.minBuyPressure || volume < cfg.minVolumeSol || token.score < 30) return;
+  if (momentum < cfg.minMomentumPct || pressure < cfg.minBuyPressure || volume < cfg.minVolumeSol) return;
   const qty=cfg.tradeSizeSol/token.lastPriceSol;
-  state.paper.positions[token.mint]={mint:token.mint,name:token.name,quantity:qty,costSol:cfg.tradeSizeSol,auto:true,entryPriceSol:token.lastPriceSol,openedAt:new Date().toISOString(),strategy:'momentum-buy-pressure'};
+  const strategy=cfg.activeStrategy || 'Exploration: momentum + buy pressure';
+  state.paper.positions[token.mint]={mint:token.mint,name:token.name,quantity:qty,costSol:cfg.tradeSizeSol,auto:true,entryPriceSol:token.lastPriceSol,openedAt:new Date().toISOString(),strategy};
   state.paper.cashSol-=cfg.tradeSizeSol;
-  const trade={id:crypto.randomUUID(),side:'BUY',mint:token.mint,name:token.name,amountSol:cfg.tradeSizeSol,priceSol:token.lastPriceSol,at:new Date().toISOString(),mode:'paper-auto',strategy:'momentum-buy-pressure'};
+  cfg.lastEntryAtByMint={...(cfg.lastEntryAtByMint||{}),[token.mint]:now};
+  const trade={id:crypto.randomUUID(),side:'BUY',mint:token.mint,name:token.name,amountSol:cfg.tradeSizeSol,priceSol:token.lastPriceSol,at:new Date().toISOString(),mode:'paper-auto',strategy,momentumPct:momentum,buyPressure:pressure,observedVolumeSol:volume};
   state.trades.unshift(trade); state.trades=state.trades.slice(0,500);
-  logEvent('auto_paper_buy','Automated paper entry: '+token.name,{mint:token.mint,amountSol:cfg.tradeSizeSol,momentumPct:momentum,buyPressure:pressure});
+  logEvent('auto_paper_buy','Automated paper entry: '+token.name,{mint:token.mint,amountSol:cfg.tradeSizeSol,momentumPct:momentum,buyPressure:pressure,strategy});
   saveTrade(trade).catch(err=>console.error('DB trade save failed:',err.message));
   savePaper(state.paper).catch(err=>console.error('DB paper save failed:',err.message));
 }
@@ -312,11 +315,32 @@ const STRATEGIES=[
  {name:'Volume expansion',lookback:8,minSamples:4,momentum:0.04,buyPressure:1.4,minVolume:0.8,takeProfit:0.2,stopLoss:0.12,maxHoldMs:20*60*1000},
  {name:'Conservative trend confirmation',lookback:12,minSamples:6,momentum:0.12,buyPressure:2.2,minVolume:1,takeProfit:0.3,stopLoss:0.1,maxHoldMs:10*60*1000}
 ];
+const researchState={lastRunAt:null,nextRunAt:null,runs:0,status:'waiting for samples',candidate:null,consistentlyWinning:false};
+function runStrategyResearch(){
+  const tokens=[...state.tokens.values()];
+  const ranked=STRATEGIES.map(rule=>simulateRule(tokens,rule)).sort((a,b)=>(b.averageReturnPct??-Infinity)-(a.averageReturnPct??-Infinity));
+  researchState.lastRunAt=new Date().toISOString(); researchState.nextRunAt=new Date(Date.now()+4*60*1000).toISOString(); researchState.runs++;
+  const best=ranked.find(x=>x.completedTrades>=30 && x.winRatePct>=60 && x.averageReturnPct>0.5);
+  if(best){
+    const r=best.settings;
+    state.paper.auto={...state.paper.auto,activeStrategy:best.name,minSamples:r.minSamples,minMomentumPct:r.momentum*100,minBuyPressure:r.buyPressure,minVolumeSol:r.minVolume,takeProfitPct:r.takeProfit*100,stopLossPct:r.stopLoss*100,maxHoldMinutes:r.maxHoldMs/60000};
+    researchState.candidate={name:best.name,completedTrades:best.completedTrades,winRatePct:best.winRatePct,averageReturnPct:best.averageReturnPct};
+    researchState.status='candidate found; requires forward validation';
+    researchState.consistentlyWinning=false;
+    logEvent('strategy_candidate','Research found a promising paper candidate: '+best.name,researchState.candidate);
+    savePaper(state.paper).catch(err=>console.error('DB paper save failed:',err.message));
+  } else {
+    researchState.status='testing variants; no sufficiently supported winner yet';
+    researchState.candidate=ranked[0]&&ranked[0].completedTrades?{name:ranked[0].name,completedTrades:ranked[0].completedTrades,winRatePct:ranked[0].winRatePct,averageReturnPct:ranked[0].averageReturnPct}:null;
+    logEvent('strategy_research','4-minute strategy research cycle completed',{runs:researchState.runs,best:researchState.candidate});
+  }
+}
+setTimeout(()=>{runStrategyResearch();setInterval(runStrategyResearch,4*60*1000);},15000);
 app.get('/api/lab', (_req,res) => {
  const tokens=[...state.tokens.values()];
  const samples=tokens.reduce((n,t)=>n+(t.priceHistory?.length||0),0);
  const strategies=STRATEGIES.map(rule=>simulateRule(tokens,rule)).sort((a,b)=>(b.averageReturnPct??-Infinity)-(a.averageReturnPct??-Infinity));
- res.json({mode:'paper-research',historicalBacktestAvailable:false,notice:'Forward-observed PumpPortal trade samples only. This is exploratory simulation, not proof of edge. No fees, slippage, latency, failed fills or survivorship bias adjustment.',tokensTracked:tokens.length,priceSamples:samples,strategies,updatedAt:new Date().toISOString()});
+ res.json({mode:'paper-research',research:researchState,autoSettings:state.paper.auto,historicalBacktestAvailable:false,notice:'Forward-observed PumpPortal trade samples only. This is exploratory simulation, not proof of edge. No fees, slippage, latency, failed fills or survivorship bias adjustment.',tokensTracked:tokens.length,priceSamples:samples,strategies,updatedAt:new Date().toISOString()});
 });
 
 app.post('/api/analysis/:mint', async (req,res) => {
