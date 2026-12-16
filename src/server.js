@@ -344,6 +344,6 @@ initDatabase().then(async connected => {
   for (const token of snapshot?.tokens || []) state.tokens.set(token.mint, token);
   state.events = snapshot?.events || [];
   state.trades = snapshot?.trades || [];
-  if (snapshot?.paper) state.paper = snapshot.paper;
+  if (snapshot?.paper) state.paper = { ...state.paper, ...snapshot.paper, auto:{...state.paper.auto,...(snapshot.paper.auto||{}),enabled:false} };
   logEvent('database', 'PostgreSQL connected; persisted state restored', { tokens:state.tokens.size, trades:state.trades.length });
 }).catch(error => { console.error('PostgreSQL initialization failed:', error.message); });
