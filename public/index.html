@@ -25,6 +25,8 @@ main{max-width:1400px;margin:auto;padding:28px}.eyebrow{color:var(--cyan);font-s
 <section class="card"><div class="section-head"><h2>New token radar</h2><div class="toolbar"><input id="search" placeholder="Search name or mint"><span class="pill" id="rows">0 results</span></div></div><div class="table-wrap"><table><thead><tr><th>TOKEN</th><th>AI SIGNAL*</th><th>BUYS</th><th>SELLS</th><th>VOLUME</th><th>MARKET CAP</th><th>RESEARCH</th></tr></thead><tbody id="tokens"><tr><td colspan="7" class="empty">Waiting for live token events…</td></tr></tbody></table></div></section>
 <aside class="card"><div class="section-head"><h2>Agent activity</h2><span class="pill">LIVE</span></div><div class="feed" id="events"><div class="empty">No events yet.</div></div></aside>
 </div>
+
+<section class="card section"><div class="section-head"><h2>Strategy research lab</h2><span class="pill">PAPER / EXPERIMENTAL</span></div><p class="muted" style="margin-top:0">Compares rule-based entry/exit ideas against observed live trade sequences. It needs real per-token trade samples before results become meaningful.</p><div id="labSummary" class="muted">Collecting trade observations…</div><div class="table-wrap"><table style="min-width:560px"><thead><tr><th>STRATEGY</th><th>TRADES</th><th>WIN RATE</th><th>AVG RETURN</th><th>COMPOUNDED</th></tr></thead><tbody id="labRows"><tr><td colspan="5" class="empty">Waiting for trade history…</td></tr></tbody></table></div></section>
 <section class="card section"><div class="section-head"><h2>Connected intelligence</h2><span class="pill">CONFIGURATION</span></div><div id="providers" class="grid"><div class="muted">Checking integrations…</div></div><div id="analysisResult" class="muted" style="margin-top:14px">Use the Analyse button on a token to request dual-model research and on-chain checks.</div></section>
 <div class="warning"><b>Simulation only.</b> No wallet signing or real-money orders. Radar scores are prototype heuristics; AI research is a separate operation and must show provider results.</div>
 <div class="footer">PUMPFUNBOT · Prototype 0.1.0 · Never share seed phrases or private keys.</div>
@@ -33,6 +35,7 @@ main{max-width:1400px;margin:auto;padding:28px}.eyebrow{color:var(--cyan);font-s
 const $=id=>document.getElementById(id);const fmt=(n,d=3)=>n==null?'—':Number(n).toFixed(d);
 function time(s){return s?new Date(s).toLocaleTimeString():''}
 async function analyseToken(mint){const box=$('analysisResult');box.textContent='Running OpenAI, Gemini and Helius checks…';try{const r=await fetch('/api/analysis/'+encodeURIComponent(mint),{method:'POST'});const d=await r.json();if(!r.ok)throw new Error(d.error||'Analysis failed');box.textContent='Combined score: '+(d.analysis.combinedScore??'—')+'/100 · '+d.analysis.providers.map(x=>x.provider+': '+(x.analysis?(x.analysis.verdict+' '+x.analysis.score+'/100'):x.error||'not configured')).join(' | ')+' · Helius: '+(d.onChain.error|| (d.onChain.enabled?'checked':'not configured'));}catch(e){box.textContent='Analysis unavailable: '+e.message;}}
+async function refreshLab(){try{const r=await fetch('/api/lab');const d=await r.json();$('labSummary').textContent=d.tokensTracked+' tokens tracked · '+d.priceSamples+' price samples · '+d.notice;$('labRows').innerHTML=d.strategies.map(x=>'<tr><td>'+esc(x.name)+'</td><td>'+x.completedTrades+'</td><td>'+(x.winRatePct==null?'—':fmt(x.winRatePct,1)+'%')+'</td><td>'+(x.averageReturnPct==null?'—':fmt(x.averageReturnPct,2)+'%')+'</td><td>'+(x.compoundedReturnPct==null?'—':fmt(x.compoundedReturnPct,2)+'%')+'</td></tr>').join('');}catch(e){$('labSummary').textContent='Lab unavailable: '+e.message;}}
 async function refresh(){try{
 const [s,t,e,p,pr]=await Promise.all(['/api/status','/api/tokens','/api/events','/api/paper','/api/providers'].map(u=>fetch(u).then(r=>r.json())));
 $('dot').className='dot '+(s.connected?'live':'');$('feedLabel').textContent=s.feedStatus;$('feedMetric').textContent=s.connected?'LIVE':s.feedStatus.toUpperCase();$('tokenCount').textContent=s.tokenCount;
@@ -43,5 +46,5 @@ $('tokens').innerHTML=items.length?items.slice(0,100).map(x=>'<tr><td><div class
 $('events').innerHTML=e.items.slice(0,12).map(x=>'<div class="event"><b>'+esc(x.message)+'</b><small>'+time(x.at)+'</small></div>').join('')||'<div class="empty">No events yet.</div>';
 }catch(err){$('feedLabel').textContent='API reconnecting';}}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-$('search').addEventListener('input',refresh);refresh();setInterval(refresh,3000);
+$('search').addEventListener('input',refresh);refresh();refreshLab();setInterval(refresh,3000);setInterval(refreshLab,15000);
 </script></body></html>
