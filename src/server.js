@@ -192,7 +192,8 @@ function startPumpPortal() {
       try { msg = JSON.parse(buffer.toString()); } catch { return; }
       const mint = msg.mint || msg.tokenAddress;
       if (mint) {
-        const isTrade = Boolean(msg.txType || msg.side);
+        const eventType = String(msg.txType || msg.side || '').toLowerCase();
+        const isTrade = eventType === 'buy' || eventType === 'sell';
         const isMigration = String(msg.txType || '').toLowerCase().includes('migration') || Boolean(msg.pool);
         const t = upsertToken(msg, isTrade ? 'trade' : 'new');
         if (t && isMigration) { state.migratedCount++; logEvent('migration', `Pump.fun migration detected: ${t.name}`, { mint: t.mint }); }
