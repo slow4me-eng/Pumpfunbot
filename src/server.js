@@ -220,8 +220,17 @@ function startPumpPortal() {
         if (t && isMigration) { state.migratedCount++; logEvent('migration', `Pump.fun migration detected: ${t.name}`, { mint: t.mint }); }
         else if (t && !isTrade) logEvent('token', `New token detected: ${t.name}`, { mint: t.mint });
       } else if (msg.message || msg.error) {
-        const notice = String(msg.message || msg.error).slice(0, 200);
-        if (/error|invalid|unauthor|api.?key|wallet|fund/i.test(notice)) state.tradeStreamError = notice;
+        const notice = String(msg.message || msg.error).slice(0, 300);
+        if (/error|invalid|unauthor|api.?key|wallet|fund|0\.02/i.test(notice)) {
+          state.tradeStreamError = notice;
+          if (/subscribeTokenTrade|subscribeAccountTrade|0\.02|funded wallet|funding/i.test(notice)) {
+            state.paper.auto.enabled = false;
+            watchedMints.clear();
+            state.subscribedTokens = 0;
+            savePaper(state.paper).catch(err => console.error('DB paper save failed:', err.message));
+            logEvent('trade_stream_blocked', 'Automatic paper trading paused because PumpPortal trade data is unavailable', { reason: notice });
+          }
+        }
         logEvent('feed_notice', notice);
       }
     });
@@ -263,6 +272,7 @@ app.get('/api/paper', (_req,res) => res.json(state.paper));
 app.post('/api/paper/auto', (req,res) => {
   const enabled=Boolean(req.body?.enabled);
   if (enabled && !process.env.PUMPPORTAL_API_KEY) return res.status(400).json({error:'PumpPortal trade stream API key is required before automatic paper trading can run.'});
+  if (enabled && state.tradeStreamError) return res.status(503).json({error:'PumpPortal is rejecting trade-stream access. Fund the wallet linked to this API key with at least 0.02 SOL, then use Retry trade connection.'});
   if (enabled && state.connected && process.env.PUMPPORTAL_API_KEY) {
     const socket = globalThis.__pumpPortalSocket;
     const mints = [...state.tokens.keys()].filter(m => !watchedMints.has(m)).slice(0, MAX_WATCHED_MINTS);
@@ -320,6 +330,24 @@ app.post('/api/paper/sell', (req,res) => {
   res.json({ ok:true, paper:state.paper });
 });
 app.get('/api/trades', (_req,res) => res.json({ items:state.trades.slice(0,100) }));
+app.post('/api/trade-stream/retry', (_req,res) => {
+  if (!process.env.PUMPPORTAL_API_KEY) return res.status(400).json({error:'PUMPPORTAL_API_KEY is not configured.'});
+  const socket = globalThis.__pumpPortalSocket;
+  if (!socket || socket.readyState === WebSocket.CLOSED) {
+    state.tradeStreamError = null;
+    watchedMints.clear();
+    state.subscribedTokens = 0;
+    startPumpPortal();
+    return res.json({ok:true,message:'Starting a fresh PumpPortal connection.'});
+  }
+  state.tradeStreamError = null;
+  watchedMints.clear();
+  state.subscribedTokens = 0;
+  try { socket.close(4000, 'Manual trade-stream reconnect'); } catch (error) {
+    return res.status(500).json({error:'Could not reconnect: '+error.message});
+  }
+  return res.json({ok:true,message:'Reconnecting and resubscribing to discovered tokens.'});
+});
 
 function simulateRule(tokens, rule) {
   const trades=[];
