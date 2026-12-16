@@ -305,7 +305,9 @@ function simulateRule(tokens, rule) {
       }
     }
   }
-  const frictionPct=2.0; // conservative combined fee/slippage assumption for paper research\n  for (const trade of trades) trade.netReturnPct=trade.returnPct-frictionPct;\n  const wins=trades.filter(t=>t.netReturnPct>0).length;
+  const frictionPct=2.0; // conservative combined fee/slippage assumption for paper research
+  for (const trade of trades) trade.netReturnPct=trade.returnPct-frictionPct;
+  const wins=trades.filter(t=>t.netReturnPct>0).length;
   const avg=trades.length?trades.reduce((n,t)=>n+t.netReturnPct,0)/trades.length:0;
   const compounded=trades.reduce((n,t)=>n*(1+t.netReturnPct/100),1)-1;
   return {name:rule.name,completedTrades:trades.length,winRatePct:trades.length?wins/trades.length*100:null,averageReturnPct:trades.length?avg:null,compoundedReturnPct:trades.length?compounded*100:null,assumedFrictionPct:frictionPct,tradeSamples:trades.slice(-20),settings:rule};
@@ -332,7 +334,8 @@ function runStrategyResearch(){
     // Candidate remains research-only until independently validated.
     researchState.candidate={name:best.name,completedTrades:best.completedTrades,winRatePct:best.winRatePct,averageReturnPct:best.averageReturnPct};
     researchState.status='candidate found; requires out-of-sample forward validation';
-    researchState.consistentlyWinning=false;\n    // Do not silently change live paper execution rules; candidate is reported for explicit review.
+    researchState.consistentlyWinning=false;
+    // Do not silently change live paper execution rules; candidate is reported for explicit review.
     logEvent('strategy_candidate','Research found a promising paper candidate: '+best.name,researchState.candidate);
     savePaper(state.paper).catch(err=>console.error('DB paper save failed:',err.message));
   } else {
