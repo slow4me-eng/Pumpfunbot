@@ -16,7 +16,7 @@ const MAX_TOKENS = Math.max(50, Math.min(1000, Number(process.env.MAX_TOKENS || 
 const STARTING_SOL = Math.max(0.1, Number(process.env.PAPER_STARTING_SOL || 10));
 
 const watchedMints = new Set();
-const MAX_WATCHED_MINTS = 100;
+const MAX_WATCHED_MINTS = Math.max(100, Math.min(5000, Number(process.env.MAX_WATCHED_MINTS || 4000)));
 
 const state = {
   connected: false,
@@ -26,10 +26,13 @@ const state = {
   tokens: new Map(),
   trades: [],
   events: [],
-  paper: { startingSol: STARTING_SOL, cashSol: STARTING_SOL, realizedPnlSol: 0, positions: {}, auto: { enabled:false, tradeSizeSol:0.05, maxOpenPositions:10, takeProfitPct:12, stopLossPct:8, maxHoldMinutes:5, minSamples:3, minMomentumPct:1, minBuyPressure:1, minVolumeSol:0.03, lastEntryAtByMint:{}, activeStrategy:'Exploration: momentum + buy pressure' } },
+  paper: { startingSol: STARTING_SOL, cashSol: STARTING_SOL, realizedPnlSol: 0, positions: {}, auto: { enabled:false, tradeSizeSol:0.01, maxOpenPositions:100, takeProfitPct:20, stopLossPct:15, maxHoldMinutes:3, minSamples:1, minMomentumPct:0, minBuyPressure:0, minVolumeSol:0, lastEntryAtByMint:{}, activeStrategy:'Broad exploration: first reliable trade' } },
   feedStatus: 'starting',
   errors: [],
-  migratedCount: 0
+  migratedCount: 0,
+  tradeMessages: 0,
+  subscribedTokens: 0,
+  autoEntrySkips: { noPrice:0, capacity:0, insufficientCash:0 }
 };
 
 function logEvent(type, message, data = {}) {
@@ -74,10 +77,11 @@ function scoreToken(t) {
 
 function autoPaperEvaluate(token) {
   const cfg = state.paper.auto;
-  if (!cfg?.enabled || !token?.lastPriceSol || token.lastPriceSol <= 0) return;
+  if (!cfg?.enabled) return;
   const now = Date.now();
   const pos = state.paper.positions[token.mint];
   if (pos?.auto) {
+    if (!token.lastPriceSol || token.lastPriceSol <= 0) return;
     const pnlPct = (token.lastPriceSol / pos.entryPriceSol - 1) * 100;
     const ageMin = (now - Date.parse(pos.openedAt)) / 60000;
     const reason = pnlPct >= cfg.takeProfitPct ? 'take-profit' : pnlPct <= -cfg.stopLossPct ? 'stop-loss' : ageMin >= cfg.maxHoldMinutes ? 'time-exit' : null;
@@ -89,32 +93,25 @@ function autoPaperEvaluate(token) {
     delete state.paper.positions[token.mint];
     const trade = { id:crypto.randomUUID(),side:'SELL',mint:token.mint,name:token.name,amountSol:proceeds,priceSol:token.lastPriceSol,pnlSol:pnl,reason,at:new Date().toISOString(),mode:'paper-auto',strategy:pos.strategy };
     state.trades.unshift(trade); state.trades=state.trades.slice(0,500);
-    logEvent('auto_paper_sell', 'Automated paper exit: '+token.name, {mint:token.mint,pnlSol:pnl,reason,strategy:pos.strategy});
+    logEvent('auto_paper_sell', 'Automated exploration exit: '+token.name, {mint:token.mint,pnlSol:pnl,reason,strategy:pos.strategy});
     saveTrade(trade).catch(err=>console.error('DB trade save failed:',err.message));
     savePaper(state.paper).catch(err=>console.error('DB paper save failed:',err.message));
     return;
   }
-  if (Object.keys(state.paper.positions).length >= cfg.maxOpenPositions || state.paper.cashSol < cfg.tradeSizeSol) return;
-  if (now - (cfg.lastEntryAtByMint?.[token.mint] || 0) < 10*60*1000) return;
-  const h=token.priceHistory||[];
-  if (h.length < cfg.minSamples) return;
-  const recent=h.slice(-cfg.minSamples);
-  const first=recent[0]?.priceSol;
-  if (!first || first<=0) return;
-  const momentum=(token.lastPriceSol/first-1)*100;
-  const buys=recent.filter(x=>x.side==='buy').length;
-  const sells=recent.filter(x=>x.side==='sell').length;
-  const pressure=(buys+1)/(sells+1);
-  const volume=recent.reduce((n,x)=>n+(x.solAmount||0),0);
-  if (momentum < cfg.minMomentumPct || pressure < cfg.minBuyPressure || volume < cfg.minVolumeSol) return;
+  // Exploration mode: sample every newly observed token once its first reliable trade price arrives.
+  // Never fabricate a price and never submit a real transaction.
+  if (!token.lastPriceSol || token.lastPriceSol <= 0) { state.autoEntrySkips.noPrice++; return; }
+  if (Object.keys(state.paper.positions).length >= cfg.maxOpenPositions) { state.autoEntrySkips.capacity++; return; }
+  if (state.paper.cashSol < cfg.tradeSizeSol) { state.autoEntrySkips.insufficientCash++; return; }
+  if (cfg.lastEntryAtByMint?.[token.mint]) return;
   const qty=cfg.tradeSizeSol/token.lastPriceSol;
-  const strategy=cfg.activeStrategy || 'Exploration: momentum + buy pressure';
+  const strategy='Exploration: first reliable trade price';
   state.paper.positions[token.mint]={mint:token.mint,name:token.name,quantity:qty,costSol:cfg.tradeSizeSol,auto:true,entryPriceSol:token.lastPriceSol,openedAt:new Date().toISOString(),strategy};
   state.paper.cashSol-=cfg.tradeSizeSol;
   cfg.lastEntryAtByMint={...(cfg.lastEntryAtByMint||{}),[token.mint]:now};
-  const trade={id:crypto.randomUUID(),side:'BUY',mint:token.mint,name:token.name,amountSol:cfg.tradeSizeSol,priceSol:token.lastPriceSol,at:new Date().toISOString(),mode:'paper-auto',strategy,momentumPct:momentum,buyPressure:pressure,observedVolumeSol:volume};
+  const trade={id:crypto.randomUUID(),side:'BUY',mint:token.mint,name:token.name,amountSol:cfg.tradeSizeSol,priceSol:token.lastPriceSol,at:new Date().toISOString(),mode:'paper-auto',strategy,observedTradeCount:token.priceHistory?.length||1};
   state.trades.unshift(trade); state.trades=state.trades.slice(0,500);
-  logEvent('auto_paper_buy','Automated paper entry: '+token.name,{mint:token.mint,amountSol:cfg.tradeSizeSol,momentumPct:momentum,buyPressure:pressure,strategy});
+  logEvent('auto_paper_buy','Exploration paper entry: '+token.name,{mint:token.mint,amountSol:cfg.tradeSizeSol,priceSol:token.lastPriceSol,strategy});
   saveTrade(trade).catch(err=>console.error('DB trade save failed:',err.message));
   savePaper(state.paper).catch(err=>console.error('DB paper save failed:',err.message));
 }
@@ -125,6 +122,7 @@ function upsertToken(raw, type = 'new') {
   const merged = prior ? { ...prior, ...Object.fromEntries(Object.entries(token).filter(([,v]) => v !== null && v !== undefined)) } : token;
   merged.priceHistory = prior?.priceHistory || [];
   if (type === 'trade') {
+    state.tradeMessages++;
     const isBuy = String(raw.txType || raw.side || '').toLowerCase() === 'buy';
     const isSell = String(raw.txType || raw.side || '').toLowerCase() === 'sell';
     if (isBuy) merged.buyCount++;
@@ -157,6 +155,7 @@ function upsertToken(raw, type = 'new') {
       if (socket?.readyState === WebSocket.OPEN) {
         socket.send(JSON.stringify({ method: 'subscribeTokenTrade', keys: [merged.mint] }));
         watchedMints.add(merged.mint);
+        state.subscribedTokens = watchedMints.size;
       }
     } catch (err) { logEvent('subscription_error', 'Could not subscribe to token trades', { message: err.message }); }
   }
@@ -179,6 +178,11 @@ function startPumpPortal() {
       state.feedStatus = 'live';
       ws.send(JSON.stringify({ method: 'subscribeNewToken' }));
       ws.send(JSON.stringify({ method: 'subscribeMigration' }));
+      // Restore token-trade subscriptions after reconnect; keep one socket for all streams.
+      if (key && watchedMints.size) {
+        const mints = [...watchedMints];
+        for (let i=0;i<mints.length;i+=500) ws.send(JSON.stringify({ method:'subscribeTokenTrade', keys:mints.slice(i,i+500) }));
+      }
       if (!key) logEvent('notice', 'New-token and migration streams active; trade streams require a PumpPortal API key and funded linked wallet.');
       logEvent('connection', 'Connected to PumpPortal live feed');
     });
@@ -218,7 +222,7 @@ startPumpPortal();
 app.get('/api/health', (_req,res) => res.json({ ok:true, service:'pumpfunbot', feed:state.feedStatus, database:databaseStatus(), uptimeSeconds:Math.floor(process.uptime()) }));
 app.get('/api/status', (_req,res) => res.json({
   connected:state.connected, feedStatus:state.feedStatus, lastMessageAt:state.lastMessageAt, database:databaseStatus(),
-  tradeStreamEnabled:Boolean(process.env.PUMPPORTAL_API_KEY), aiProviders:{openai:Boolean(process.env.OPENAI_API_KEY),gemini:Boolean(process.env.GEMINI_API_KEY)}, migratedCount:state.migratedCount, watchedMints:watchedMints.size,
+  tradeStreamEnabled:Boolean(process.env.PUMPPORTAL_API_KEY), tradeMessages:state.tradeMessages, subscribedTokens:watchedMints.size, autoEntrySkips:state.autoEntrySkips, aiProviders:{openai:Boolean(process.env.OPENAI_API_KEY),gemini:Boolean(process.env.GEMINI_API_KEY)}, migratedCount:state.migratedCount, watchedMints:watchedMints.size,
   startedAt:state.startedAt, tokenCount:state.tokens.size, mode:'paper',
   paper:{ cashSol:state.paper.cashSol, realizedPnlSol:state.paper.realizedPnlSol, openPositions:Object.keys(state.paper.positions).length, autoEnabled:Boolean(state.paper.auto?.enabled) }
 }));
@@ -235,8 +239,8 @@ app.get('/api/paper', (_req,res) => res.json(state.paper));
 app.post('/api/paper/auto', (req,res) => {
   const enabled=Boolean(req.body?.enabled);
   if (enabled && !process.env.PUMPPORTAL_API_KEY) return res.status(400).json({error:'PumpPortal trade stream API key is required before automatic paper trading can run.'});
-  state.paper.auto={...state.paper.auto,enabled};
-  logEvent('auto_paper_config',enabled?'Automatic paper trading enabled':'Automatic paper trading paused');
+  state.paper.auto={...state.paper.auto,enabled,tradeSizeSol:0.01,maxOpenPositions:100,takeProfitPct:20,stopLossPct:15,maxHoldMinutes:3,minSamples:1,minMomentumPct:0,minBuyPressure:0,minVolumeSol:0,activeStrategy:'Broad exploration: first reliable trade'};
+  logEvent('auto_paper_config',enabled?'Broad exploration paper trading enabled':'Automatic paper trading paused');
   savePaper(state.paper).catch(err=>console.error('DB paper save failed:',err.message));
   res.json({ok:true,auto:state.paper.auto});
 });
