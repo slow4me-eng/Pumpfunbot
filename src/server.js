@@ -32,6 +32,10 @@ const state = {
   migratedCount: 0,
   tradeMessages: 0,
   subscribedTokens: 0,
+  tradeSubscriptionsSent: 0,
+  lastTradeAt: null,
+  lastSubscriptionAt: null,
+  tradeStreamError: null,
   autoEntrySkips: { noPrice:0, capacity:0, insufficientCash:0 }
 };
 
@@ -119,10 +123,17 @@ function upsertToken(raw, type = 'new') {
   const token = cleanToken(raw);
   if (!token) return;
   const prior = state.tokens.get(token.mint);
-  const merged = prior ? { ...prior, ...Object.fromEntries(Object.entries(token).filter(([,v]) => v !== null && v !== undefined)) } : token;
+  const merged = prior
+    ? { ...prior, ...Object.fromEntries(Object.entries(token).filter(([k,v]) =>
+        v !== null && v !== undefined &&
+        !(type === 'trade' && ['createdAt','lastTradeAt','buyCount','sellCount','volumeSol','lastPriceSol'].includes(k))
+      )) }
+    : token;
   merged.priceHistory = prior?.priceHistory || [];
   if (type === 'trade') {
     state.tradeMessages++;
+    state.lastTradeAt = new Date().toISOString();
+    state.tradeStreamError = null;
     const isBuy = String(raw.txType || raw.side || '').toLowerCase() === 'buy';
     const isSell = String(raw.txType || raw.side || '').toLowerCase() === 'sell';
     if (isBuy) merged.buyCount++;
@@ -156,6 +167,8 @@ function upsertToken(raw, type = 'new') {
         socket.send(JSON.stringify({ method: 'subscribeTokenTrade', keys: [merged.mint] }));
         watchedMints.add(merged.mint);
         state.subscribedTokens = watchedMints.size;
+        state.tradeSubscriptionsSent++;
+        state.lastSubscriptionAt = new Date().toISOString();
       }
     } catch (err) { logEvent('subscription_error', 'Could not subscribe to token trades', { message: err.message }); }
   }
@@ -179,9 +192,17 @@ function startPumpPortal() {
       ws.send(JSON.stringify({ method: 'subscribeNewToken' }));
       ws.send(JSON.stringify({ method: 'subscribeMigration' }));
       // Restore token-trade subscriptions after reconnect; keep one socket for all streams.
-      if (key && watchedMints.size) {
-        const mints = [...watchedMints];
-        for (let i=0;i<mints.length;i+=500) ws.send(JSON.stringify({ method:'subscribeTokenTrade', keys:mints.slice(i,i+500) }));
+      if (key) {
+        // Re-subscribe every token already discovered after a reconnect/redeploy.
+        const mints = [...new Set([...watchedMints, ...state.tokens.keys()])].slice(0, MAX_WATCHED_MINTS);
+        for (let i=0;i<mints.length;i+=100) {
+          ws.send(JSON.stringify({ method:'subscribeTokenTrade', keys:mints.slice(i,i+100) }));
+          for (const mint of mints.slice(i,i+100)) watchedMints.add(mint);
+          state.tradeSubscriptionsSent += mints.slice(i,i+100).length;
+          state.lastSubscriptionAt = new Date().toISOString();
+        }
+        state.subscribedTokens = watchedMints.size;
+        state.tradeStreamError = null;
       }
       if (!key) logEvent('notice', 'New-token and migration streams active; trade streams require a PumpPortal API key and funded linked wallet.');
       logEvent('connection', 'Connected to PumpPortal live feed');
@@ -199,7 +220,9 @@ function startPumpPortal() {
         if (t && isMigration) { state.migratedCount++; logEvent('migration', `Pump.fun migration detected: ${t.name}`, { mint: t.mint }); }
         else if (t && !isTrade) logEvent('token', `New token detected: ${t.name}`, { mint: t.mint });
       } else if (msg.message || msg.error) {
-        logEvent('feed_notice', String(msg.message || msg.error).slice(0, 200));
+        const notice = String(msg.message || msg.error).slice(0, 200);
+        if (/error|invalid|unauthor|api.?key|wallet|fund/i.test(notice)) state.tradeStreamError = notice;
+        logEvent('feed_notice', notice);
       }
     });
     ws.on('close', () => {
@@ -223,7 +246,7 @@ startPumpPortal();
 app.get('/api/health', (_req,res) => res.json({ ok:true, service:'pumpfunbot', feed:state.feedStatus, database:databaseStatus(), uptimeSeconds:Math.floor(process.uptime()) }));
 app.get('/api/status', (_req,res) => res.json({
   connected:state.connected, feedStatus:state.feedStatus, lastMessageAt:state.lastMessageAt, database:databaseStatus(),
-  tradeStreamEnabled:Boolean(process.env.PUMPPORTAL_API_KEY), tradeMessages:state.tradeMessages, subscribedTokens:watchedMints.size, autoEntrySkips:state.autoEntrySkips, aiProviders:{openai:Boolean(process.env.OPENAI_API_KEY),gemini:Boolean(process.env.GEMINI_API_KEY)}, migratedCount:state.migratedCount, watchedMints:watchedMints.size,
+  tradeStreamEnabled:Boolean(process.env.PUMPPORTAL_API_KEY), tradeStreamStatus: !process.env.PUMPPORTAL_API_KEY ? 'api_key_missing' : state.tradeStreamError ? 'provider_error' : state.tradeMessages ? 'receiving_trades' : watchedMints.size ? 'subscribed_waiting_for_trades' : state.connected ? 'waiting_for_new_tokens' : 'feed_disconnected', tradeStreamError:state.tradeStreamError, tradeMessages:state.tradeMessages, lastTradeAt:state.lastTradeAt, lastSubscriptionAt:state.lastSubscriptionAt, tradeSubscriptionsSent:state.tradeSubscriptionsSent, subscribedTokens:watchedMints.size, autoEntrySkips:state.autoEntrySkips, aiProviders:{openai:Boolean(process.env.OPENAI_API_KEY),gemini:Boolean(process.env.GEMINI_API_KEY)}, migratedCount:state.migratedCount, watchedMints:watchedMints.size,
   startedAt:state.startedAt, tokenCount:state.tokens.size, mode:'paper',
   paper:{ cashSol:state.paper.cashSol, realizedPnlSol:state.paper.realizedPnlSol, openPositions:Object.keys(state.paper.positions).length, autoEnabled:Boolean(state.paper.auto?.enabled) }
 }));
@@ -240,6 +263,17 @@ app.get('/api/paper', (_req,res) => res.json(state.paper));
 app.post('/api/paper/auto', (req,res) => {
   const enabled=Boolean(req.body?.enabled);
   if (enabled && !process.env.PUMPPORTAL_API_KEY) return res.status(400).json({error:'PumpPortal trade stream API key is required before automatic paper trading can run.'});
+  if (enabled && state.connected && process.env.PUMPPORTAL_API_KEY) {
+    const socket = globalThis.__pumpPortalSocket;
+    const mints = [...state.tokens.keys()].filter(m => !watchedMints.has(m)).slice(0, MAX_WATCHED_MINTS);
+    for (let i=0;i<mints.length;i+=100) {
+      socket?.send(JSON.stringify({ method:'subscribeTokenTrade', keys:mints.slice(i,i+100) }));
+      for (const mint of mints.slice(i,i+100)) watchedMints.add(mint);
+      state.tradeSubscriptionsSent += mints.slice(i,i+100).length;
+      state.lastSubscriptionAt = new Date().toISOString();
+    }
+    state.subscribedTokens = watchedMints.size;
+  }
   state.paper.auto={...state.paper.auto,enabled,tradeSizeSol:0.01,maxOpenPositions:100,takeProfitPct:20,stopLossPct:15,maxHoldMinutes:3,minSamples:1,minMomentumPct:0,minBuyPressure:0,minVolumeSol:0,activeStrategy:'Broad exploration: first reliable trade'};
   logEvent('auto_paper_config',enabled?'Broad exploration paper trading enabled':'Automatic paper trading paused');
   savePaper(state.paper).catch(err=>console.error('DB paper save failed:',err.message));
@@ -373,7 +407,7 @@ app.post('/api/analysis/:mint', async (req,res) => {
     res.json({ token, onChain, analysis });
   } catch (error) { res.status(502).json({ error:'Analysis provider error', message:error.message }); }
 });
-app.get('/api/providers', (_req,res) => res.json({ openai:{configured:Boolean(process.env.OPENAI_API_KEY),model:process.env.OPENAI_MODEL||'gpt-4.1-mini'}, gemini:{configured:Boolean(process.env.GEMINI_API_KEY),model:process.env.GEMINI_MODEL||'gemini-2.5-flash'}, helius:{configured:Boolean(process.env.HELIUS_API_KEY)}, pumpportal:{configured:true,apiKeyConfigured:Boolean(process.env.PUMPPORTAL_API_KEY),tradeStreamEnabled:Boolean(process.env.PUMPPORTAL_API_KEY)}, database:databaseStatus() }));
+app.get('/api/providers', (_req,res) => res.json({ openai:{configured:Boolean(process.env.OPENAI_API_KEY),model:process.env.OPENAI_MODEL||'gpt-4.1-mini'}, gemini:{configured:Boolean(process.env.GEMINI_API_KEY),model:process.env.GEMINI_MODEL||'gemini-2.5-flash'}, helius:{configured:Boolean(process.env.HELIUS_API_KEY)}, pumpportal:{configured:true,apiKeyConfigured:Boolean(process.env.PUMPPORTAL_API_KEY),tradeStreamEnabled:Boolean(process.env.PUMPPORTAL_API_KEY),tradeMessages:state.tradeMessages,subscribedTokens:watchedMints.size,status:!process.env.PUMPPORTAL_API_KEY?'API key missing':state.tradeStreamError|| (state.tradeMessages?'Receiving token trades':watchedMints.size?'Subscribed; waiting for first trade':'Waiting for new token subscriptions')}, database:databaseStatus() }));
 app.get('*', (_req,res) => res.sendFile(path.join(__dirname, '..', 'public', 'index.html')));
 app.listen(PORT, () => console.log(`Pumpfunbot listening on ${PORT}`));
 initDatabase().then(async connected => {
