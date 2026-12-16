@@ -194,8 +194,6 @@ app.post('/api/paper/buy', (req,res) => {
   logEvent('paper_trade', `Paper buy: ${token.name}`, { mint, amountSol:amount });
   savePaper(state.paper).catch(err => console.error('DB paper save failed:', err.message));
   saveTrade(state.trades[0]).catch(err => console.error('DB trade save failed:', err.message));
-  savePaper(state.paper).catch(err => console.error('DB paper save failed:', err.message));
-  saveTrade(state.trades[0]).catch(err => console.error('DB trade save failed:', err.message));
   res.json({ ok:true, paper:state.paper });
 });
 app.post('/api/paper/sell', (req,res) => {
@@ -216,6 +214,8 @@ app.post('/api/paper/sell', (req,res) => {
   if (p.quantity <= 1e-12) delete state.paper.positions[mint];
   state.trades.unshift({ id:crypto.randomUUID(), side:'SELL', mint, name:p.name, amountSol:proceeds, priceSol:price, pnlSol:proceeds-cost, at:new Date().toISOString(), mode:'paper' });
   logEvent('paper_trade', `Paper sell: ${p.name}`, { mint, proceeds, pnlSol:proceeds-cost });
+  savePaper(state.paper).catch(err => console.error('DB paper save failed:', err.message));
+  saveTrade(state.trades[0]).catch(err => console.error('DB trade save failed:', err.message));
   res.json({ ok:true, paper:state.paper });
 });
 app.get('/api/trades', (_req,res) => res.json({ items:state.trades.slice(0,100) }));
