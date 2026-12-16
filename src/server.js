@@ -3,6 +3,8 @@ import express from 'express';
 import WebSocket from 'ws';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { initDatabase, loadSnapshot, saveToken, saveEvent, saveTrade, savePaper, databaseStatus } from './database.js';
+import { inspectOnChain, analyseToken } from './providers.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -33,6 +35,7 @@ const state = {
 function logEvent(type, message, data = {}) {
   state.events.unshift({ id: crypto.randomUUID(), at: new Date().toISOString(), type, message, data });
   state.events = state.events.slice(0, 100);
+  saveEvent(state.events[0]).catch(err => console.error('DB event save failed:', err.message));
 }
 function num(v) { const n = Number(v); return Number.isFinite(n) ? n : null; }
 function cleanToken(raw) {
@@ -89,6 +92,7 @@ function upsertToken(raw, type = 'new') {
   merged.reasons = analysis.reasons;
   merged.updatedAt = new Date().toISOString();
   state.tokens.set(merged.mint, merged);
+  saveToken(merged).catch(err => console.error('DB token save failed:', err.message));
   if (state.tokens.size > MAX_TOKENS) {
     const oldest = [...state.tokens.values()].sort((a,b) => a.updatedAt.localeCompare(b.updatedAt))[0];
     if (oldest) state.tokens.delete(oldest.mint);
@@ -159,7 +163,7 @@ startPumpPortal();
 
 app.get('/api/health', (_req,res) => res.json({ ok:true, service:'pumpfunbot', feed:state.feedStatus, uptimeSeconds:Math.floor(process.uptime()) }));
 app.get('/api/status', (_req,res) => res.json({
-  connected:state.connected, feedStatus:state.feedStatus, lastMessageAt:state.lastMessageAt,
+  connected:state.connected, feedStatus:state.feedStatus, lastMessageAt:state.lastMessageAt, database:databaseStatus(),
   tradeStreamEnabled:Boolean(process.env.PUMPPORTAL_API_KEY), aiProviders:{openai:Boolean(process.env.OPENAI_API_KEY),gemini:Boolean(process.env.GEMINI_API_KEY)}, migratedCount:state.migratedCount, watchedMints:watchedMints.size,
   startedAt:state.startedAt, tokenCount:state.tokens.size, mode:'paper',
   paper:{ cashSol:state.paper.cashSol, realizedPnlSol:state.paper.realizedPnlSol, openPositions:Object.keys(state.paper.positions).length }
@@ -188,6 +192,10 @@ app.post('/api/paper/buy', (req,res) => {
   state.paper.positions[mint] = p; state.paper.cashSol -= amount;
   state.trades.unshift({ id:crypto.randomUUID(), side:'BUY', mint, name:token.name, amountSol:amount, priceSol:price, at:new Date().toISOString(), mode:'paper' });
   logEvent('paper_trade', `Paper buy: ${token.name}`, { mint, amountSol:amount });
+  savePaper(state.paper).catch(err => console.error('DB paper save failed:', err.message));
+  saveTrade(state.trades[0]).catch(err => console.error('DB trade save failed:', err.message));
+  savePaper(state.paper).catch(err => console.error('DB paper save failed:', err.message));
+  saveTrade(state.trades[0]).catch(err => console.error('DB trade save failed:', err.message));
   res.json({ ok:true, paper:state.paper });
 });
 app.post('/api/paper/sell', (req,res) => {
@@ -211,5 +219,30 @@ app.post('/api/paper/sell', (req,res) => {
   res.json({ ok:true, paper:state.paper });
 });
 app.get('/api/trades', (_req,res) => res.json({ items:state.trades.slice(0,100) }));
+app.post('/api/analysis/:mint', async (req,res) => {
+  const token = state.tokens.get(req.params.mint);
+  if (!token) return res.status(404).json({ error:'Token not found in current feed or database' });
+  try {
+    const onChain = await inspectOnChain(token.mint, token.creator);
+    const analysis = await analyseToken(token, onChain);
+    token.onChain = onChain;
+    token.aiAnalysis = analysis;
+    token.aiScore = analysis.combinedScore;
+    token.updatedAt = new Date().toISOString();
+    saveToken(token).catch(err => console.error('DB token save failed:', err.message));
+    logEvent('ai_analysis', 'Dual-model analysis completed: ' + token.name, { mint:token.mint, score:analysis.combinedScore });
+    res.json({ token, onChain, analysis });
+  } catch (error) { res.status(502).json({ error:'Analysis provider error', message:error.message }); }
+});
+app.get('/api/providers', (_req,res) => res.json({ openai:{configured:Boolean(process.env.OPENAI_API_KEY),model:process.env.OPENAI_MODEL||'gpt-4.1-mini'}, gemini:{configured:Boolean(process.env.GEMINI_API_KEY),model:process.env.GEMINI_MODEL||'gemini-2.5-flash'}, helius:{configured:Boolean(process.env.HELIUS_API_KEY)}, pumpportal:{configured:Boolean(process.env.PUMPPORTAL_API_KEY)} }));
 app.get('*', (_req,res) => res.sendFile(path.join(__dirname, '..', 'public', 'index.html')));
 app.listen(PORT, () => console.log(`Pumpfunbot listening on ${PORT}`));
+initDatabase().then(async connected => {
+  if (!connected) { console.warn('DATABASE_URL not configured; data will remain in memory only.'); return; }
+  const snapshot = await loadSnapshot();
+  for (const token of snapshot?.tokens || []) state.tokens.set(token.mint, token);
+  state.events = snapshot?.events || [];
+  state.trades = snapshot?.trades || [];
+  if (snapshot?.paper) state.paper = snapshot.paper;
+  logEvent('database', 'PostgreSQL connected; persisted state restored', { tokens:state.tokens.size, trades:state.trades.length });
+}).catch(error => { console.error('PostgreSQL initialization failed:', error.message); });
