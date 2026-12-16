@@ -26,7 +26,7 @@ const state = {
   tokens: new Map(),
   trades: [],
   events: [],
-  paper: { startingSol: STARTING_SOL, cashSol: STARTING_SOL, realizedPnlSol: 0, positions: {} },
+  paper: { startingSol: STARTING_SOL, cashSol: STARTING_SOL, realizedPnlSol: 0, positions: {}, auto: { enabled:false, tradeSizeSol:0.25, maxOpenPositions:3, takeProfitPct:25, stopLossPct:12, maxHoldMinutes:20, minSamples:5, minMomentumPct:5, minBuyPressure:1.5, minVolumeSol:0.3 } },
   feedStatus: 'starting',
   errors: [],
   migratedCount: 0
@@ -71,6 +71,50 @@ function scoreToken(t) {
   if (t.sellCount > t.buyCount) score -= 20;
   return { score: Math.max(0, Math.min(100, score)), reasons };
 }
+
+function autoPaperEvaluate(token) {
+  const cfg = state.paper.auto;
+  if (!cfg?.enabled || !token?.lastPriceSol || token.lastPriceSol <= 0) return;
+  const now = Date.now();
+  const pos = state.paper.positions[token.mint];
+  if (pos?.auto) {
+    const pnlPct = (token.lastPriceSol / pos.entryPriceSol - 1) * 100;
+    const ageMin = (now - Date.parse(pos.openedAt)) / 60000;
+    const reason = pnlPct >= cfg.takeProfitPct ? 'take-profit' : pnlPct <= -cfg.stopLossPct ? 'stop-loss' : ageMin >= cfg.maxHoldMinutes ? 'time-exit' : null;
+    if (!reason) return;
+    const proceeds = pos.quantity * token.lastPriceSol;
+    const pnl = proceeds - pos.costSol;
+    state.paper.cashSol += proceeds;
+    state.paper.realizedPnlSol += pnl;
+    delete state.paper.positions[token.mint];
+    const trade = { id:crypto.randomUUID(),side:'SELL',mint:token.mint,name:token.name,amountSol:proceeds,priceSol:token.lastPriceSol,pnlSol:pnl,reason,at:new Date().toISOString(),mode:'paper-auto' };
+    state.trades.unshift(trade); state.trades=state.trades.slice(0,500);
+    logEvent('auto_paper_sell', 'Automated paper exit: '+token.name, {mint:token.mint,pnlSol:pnl,reason});
+    saveTrade(trade).catch(err=>console.error('DB trade save failed:',err.message));
+    savePaper(state.paper).catch(err=>console.error('DB paper save failed:',err.message));
+    return;
+  }
+  if (Object.keys(state.paper.positions).length >= cfg.maxOpenPositions || state.paper.cashSol < cfg.tradeSizeSol) return;
+  const h=token.priceHistory||[];
+  if (h.length < cfg.minSamples) return;
+  const recent=h.slice(-cfg.minSamples);
+  const first=recent[0]?.priceSol;
+  if (!first || first<=0) return;
+  const momentum=(token.lastPriceSol/first-1)*100;
+  const buys=recent.filter(x=>x.side==='buy').length;
+  const sells=recent.filter(x=>x.side==='sell').length;
+  const pressure=(buys+1)/(sells+1);
+  const volume=recent.reduce((n,x)=>n+(x.solAmount||0),0);
+  if (momentum < cfg.minMomentumPct || pressure < cfg.minBuyPressure || volume < cfg.minVolumeSol || token.score < 30) return;
+  const qty=cfg.tradeSizeSol/token.lastPriceSol;
+  state.paper.positions[token.mint]={mint:token.mint,name:token.name,quantity:qty,costSol:cfg.tradeSizeSol,auto:true,entryPriceSol:token.lastPriceSol,openedAt:new Date().toISOString(),strategy:'momentum-buy-pressure'};
+  state.paper.cashSol-=cfg.tradeSizeSol;
+  const trade={id:crypto.randomUUID(),side:'BUY',mint:token.mint,name:token.name,amountSol:cfg.tradeSizeSol,priceSol:token.lastPriceSol,at:new Date().toISOString(),mode:'paper-auto',strategy:'momentum-buy-pressure'};
+  state.trades.unshift(trade); state.trades=state.trades.slice(0,500);
+  logEvent('auto_paper_buy','Automated paper entry: '+token.name,{mint:token.mint,amountSol:cfg.tradeSizeSol,momentumPct:momentum,buyPressure:pressure});
+  saveTrade(trade).catch(err=>console.error('DB trade save failed:',err.message));
+  savePaper(state.paper).catch(err=>console.error('DB paper save failed:',err.message));
+}
 function upsertToken(raw, type = 'new') {
   const token = cleanToken(raw);
   if (!token) return;
@@ -98,6 +142,7 @@ function upsertToken(raw, type = 'new') {
   merged.reasons = analysis.reasons;
   merged.updatedAt = new Date().toISOString();
   state.tokens.set(merged.mint, merged);
+  if (type === 'trade') autoPaperEvaluate(merged);
   saveToken(merged).catch(err => console.error('DB token save failed:', err.message));
   if (state.tokens.size > MAX_TOKENS) {
     const oldest = [...state.tokens.values()].sort((a,b) => a.updatedAt.localeCompare(b.updatedAt))[0];
@@ -172,7 +217,7 @@ app.get('/api/status', (_req,res) => res.json({
   connected:state.connected, feedStatus:state.feedStatus, lastMessageAt:state.lastMessageAt, database:databaseStatus(),
   tradeStreamEnabled:Boolean(process.env.PUMPPORTAL_API_KEY), aiProviders:{openai:Boolean(process.env.OPENAI_API_KEY),gemini:Boolean(process.env.GEMINI_API_KEY)}, migratedCount:state.migratedCount, watchedMints:watchedMints.size,
   startedAt:state.startedAt, tokenCount:state.tokens.size, mode:'paper',
-  paper:{ cashSol:state.paper.cashSol, realizedPnlSol:state.paper.realizedPnlSol, openPositions:Object.keys(state.paper.positions).length }
+  paper:{ cashSol:state.paper.cashSol, realizedPnlSol:state.paper.realizedPnlSol, openPositions:Object.keys(state.paper.positions).length, autoEnabled:Boolean(state.paper.auto?.enabled) }
 }));
 app.get('/api/tokens', (req,res) => {
   const q = String(req.query.q || '').toLowerCase();
@@ -184,6 +229,14 @@ app.get('/api/tokens', (req,res) => {
 });
 app.get('/api/events', (_req,res) => res.json({ items:state.events }));
 app.get('/api/paper', (_req,res) => res.json(state.paper));
+app.post('/api/paper/auto', (req,res) => {
+  const enabled=Boolean(req.body?.enabled);
+  if (enabled && !process.env.PUMPPORTAL_API_KEY) return res.status(400).json({error:'PumpPortal trade stream API key is required before automatic paper trading can run.'});
+  state.paper.auto={...state.paper.auto,enabled};
+  logEvent('auto_paper_config',enabled?'Automatic paper trading enabled':'Automatic paper trading paused');
+  savePaper(state.paper).catch(err=>console.error('DB paper save failed:',err.message));
+  res.json({ok:true,auto:state.paper.auto});
+});
 app.post('/api/paper/buy', (req,res) => {
   const { mint, amountSol } = req.body || {};
   const amount = Number(amountSol);
