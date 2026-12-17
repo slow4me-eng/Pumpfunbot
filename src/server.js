@@ -3,7 +3,7 @@ import express from 'express';
 import WebSocket from 'ws';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { initDatabase, loadSnapshot, saveToken, saveEvent, saveTrade, savePaper, saveObservation, databaseStatus } from './database.js';
+import { initDatabase, loadSnapshot, saveToken, saveEvent, saveTrade, savePaper, saveObservation, databaseStatus, readReportData } from './database.js';
 import { inspectOnChain, analyseToken } from './providers.js';
 import { runAgentCycle } from './agents.js';
 import { researchContext } from './research-playbook.js';
@@ -363,6 +363,51 @@ app.post('/api/paper/sell', (req,res) => {
   res.json({ ok:true, paper:state.paper });
 });
 app.get('/api/trades', (_req,res) => res.json({ items:state.trades.slice(0,100) }));
+
+app.get('/api/report', async (req,res) => {
+  try {
+    const date = String(req.query.date || new Date().toISOString().slice(0,10));
+    const offsetMinutes = Math.max(-720, Math.min(840, Number(req.query.utcOffsetMinutes ?? 120)));
+    if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(date)) return res.status(400).json({error:'date must use YYYY-MM-DD'});
+    const localStart = new Date(`${date}T00:00:00.000Z`);
+    if (!Number.isFinite(localStart.getTime())) return res.status(400).json({error:'Invalid date'});
+    const start = new Date(localStart.getTime() - offsetMinutes * 60000);
+    const end = new Date(start.getTime() + 86400000);
+    const db = await readReportData(start.toISOString(), end.toISOString());
+    const inMemoryTrades = state.trades.filter(t => {
+      const at = Date.parse(t.at || t.createdAt || '');
+      return Number.isFinite(at) && at >= start.getTime() && at < end.getTime();
+    });
+    const tradeMap = new Map();
+    for (const trade of [...db.trades, ...inMemoryTrades]) if (trade?.id) tradeMap.set(trade.id, trade);
+    const trades = [...tradeMap.values()].sort((a,b)=>Date.parse(a.at||0)-Date.parse(b.at||0));
+    const sells = trades.filter(t => String(t.side).toUpperCase()==='SELL');
+    const pnlValues = sells.map(t => Number(t.pnlSol)).filter(Number.isFinite);
+    const wins = pnlValues.filter(v=>v>0).length;
+    const losses = pnlValues.filter(v=>v<0).length;
+    const byToken = new Map();
+    for (const t of trades) {
+      const key = t.mint || t.name || 'unknown';
+      const row = byToken.get(key) || {mint:t.mint||null,name:t.name||'Unknown',buys:0,sells:0,realizedPnlSol:0};
+      if (String(t.side).toUpperCase()==='BUY') row.buys++;
+      if (String(t.side).toUpperCase()==='SELL') { row.sells++; row.realizedPnlSol += Number(t.pnlSol)||0; }
+      byToken.set(key,row);
+    }
+    res.json({
+      reportVersion:1, generatedAt:new Date().toISOString(), date, timezoneOffsetMinutes:offsetMinutes,
+      period:{start:start.toISOString(),end:end.toISOString()},
+      dataSources:{database:db.available,databaseReason:db.reason||null,inMemoryTradeRecords:inMemoryTrades.length,databaseTradeRecords:db.trades.length},
+      summary:{tradeRecords:trades.length,buyRecords:trades.filter(t=>String(t.side).toUpperCase()==='BUY').length,sellRecords:sells.length,wins,losses,winRatePct:pnlValues.length?Number((wins/pnlValues.length*100).toFixed(2)):null,realizedPnlSol:Number(pnlValues.reduce((a,b)=>a+b,0).toFixed(9)),openPositions:Object.keys(state.paper.positions||{}).length,cashSol:state.paper.cashSol,portfolioRealizedPnlSol:state.paper.realizedPnlSol},
+      trades, tokenPerformance:[...byToken.values()].sort((a,b)=>b.realizedPnlSol-a.realizedPnlSol),
+      openPositions:state.paper.positions, scoutAndAgentReport:agentReport,
+      relevantEvents:db.available?db.events:state.events.filter(e=>{const at=Date.parse(e.at||'');return Number.isFinite(at)&&at>=start.getTime()&&at<end.getTime();}),
+      system:{feedStatus:state.feedStatus,tradeStreamError:state.tradeStreamError,database:databaseStatus(),autoPaperEnabled:Boolean(state.paper.auto?.enabled),autoEntrySkips:state.autoEntrySkips}
+    });
+  } catch (error) {
+    res.status(500).json({error:'Could not build report',message:error.message,database:databaseStatus()});
+  }
+});
+
 app.post('/api/trade-stream/retry', (_req,res) => {
   if (!process.env.PUMPPORTAL_API_KEY) return res.status(400).json({error:'PUMPPORTAL_API_KEY is not configured.'});
   const socket = globalThis.__pumpPortalSocket;
