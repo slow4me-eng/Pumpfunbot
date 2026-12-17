@@ -25,12 +25,12 @@ export function databaseStatus() {
 
 export async function initDatabase() {
   if (!process.env.DATABASE_URL) return false;
-  let internal = false;
-  try { internal = /\.internal$/i.test(new URL(process.env.DATABASE_URL).hostname); } catch {}
+  let requireTls = process.env.DATABASE_SSL === 'true';
+  try { requireTls = requireTls || new URL(process.env.DATABASE_URL).searchParams.get('sslmode') === 'require'; } catch {}
   pool = new Pool({
     connectionString: process.env.DATABASE_URL,
-    // Render private-network URLs do not require TLS; external URLs do.
-    ssl: process.env.DATABASE_SSL === 'false' || internal ? false : { rejectUnauthorized: false },
+    // Render external URLs include sslmode=require; internal URLs do not need TLS.
+    ssl: requireTls ? { rejectUnauthorized: false } : false,
     max: 5,
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 10000,
