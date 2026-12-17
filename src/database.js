@@ -9,6 +9,8 @@ let flushInProgress = false;
 let lastFlushErrorAt = 0;
 const pendingObservations = [];
 let observationFlushInProgress = false;
+let databaseError = null;
+let droppedObservations = 0;
 
 export function databaseStatus() {
   let hostType = 'not-configured';
@@ -18,14 +20,17 @@ export function databaseStatus() {
   } catch {
     if (process.env.DATABASE_URL) hostType = 'configured-unparseable';
   }
-  return { configured: Boolean(process.env.DATABASE_URL), ready, hostType, queuedTokenWrites: pendingTokens.size, error: null };
+  return { configured: Boolean(process.env.DATABASE_URL), ready, hostType, queuedTokenWrites: pendingTokens.size, queuedObservations: pendingObservations.length, droppedObservations, error: databaseError };
 }
 
 export async function initDatabase() {
   if (!process.env.DATABASE_URL) return false;
+  let internal = false;
+  try { internal = /\\.internal$/i.test(new URL(process.env.DATABASE_URL).hostname); } catch {}
   pool = new Pool({
     connectionString: process.env.DATABASE_URL,
-    ssl: process.env.DATABASE_SSL === 'false' ? false : { rejectUnauthorized: false },
+    // Render private-network URLs do not require TLS; external URLs do.
+    ssl: process.env.DATABASE_SSL === 'false' || internal ? false : { rejectUnauthorized: false },
     max: 5,
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 10000,
@@ -38,7 +43,7 @@ export async function initDatabase() {
       lastFlushErrorAt = now;
     }
   });
-  await pool.query(`
+  try { await pool.query(`
     CREATE TABLE IF NOT EXISTS tokens (
       mint TEXT PRIMARY KEY, payload JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
@@ -54,7 +59,13 @@ export async function initDatabase() {
     CREATE TABLE IF NOT EXISTS bot_state (
       id INTEGER PRIMARY KEY CHECK (id = 1), payload JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
-  `);
+  `); } catch (error) {
+    databaseError = error.message;
+    const failedPool = pool; pool = null;
+    try { await failedPool.end(); } catch {}
+    throw error;
+  }
+  databaseError = null;
   ready = true;
   flushTimer = setInterval(() => { flushTokenWrites(); flushObservations(); }, 1000);
   flushTimer.unref?.();
@@ -75,6 +86,7 @@ async function flushTokenWrites() {
       [batch.map(([mint]) => mint), batch.map(([, token]) => JSON.stringify(token))]
     );
   } catch (error) {
+    databaseError = error.message;
     for (const [mint, token] of batch) {
       if (!pendingTokens.has(mint)) pendingTokens.set(mint, token);
     }
@@ -95,6 +107,7 @@ async function flushObservations() {
   try {
     await pool.query('INSERT INTO trade_observations(id,mint,wallet,side,price_sol,sol_amount,observed_at) SELECT * FROM unnest($1::text[],$2::text[],$3::text[],$4::text[],$5::float8[],$6::float8[],$7::timestamptz[]) ON CONFLICT(id) DO NOTHING', [batch.map(x=>x.id),batch.map(x=>x.mint),batch.map(x=>x.wallet),batch.map(x=>x.side),batch.map(x=>x.priceSol),batch.map(x=>x.solAmount),batch.map(x=>x.at)]);
   } catch (error) {
+    databaseError = error.message;
     pendingObservations.unshift(...batch);
     const now = Date.now();
     if (now - lastFlushErrorAt > 60000) { console.error('PostgreSQL trade-observation batch failed; writes queued for retry:', error.message); lastFlushErrorAt = now; }
@@ -102,8 +115,9 @@ async function flushObservations() {
 }
 
 export function saveObservation(observation) {
-  if (!ready || !observation?.id || !observation?.mint) return;
+  if (!observation?.id || !observation?.mint) return;
   if (pendingObservations.length < 10000) pendingObservations.push(observation);
+  else droppedObservations++;
 }
 export async function loadSnapshot() {
   if (!ready) return null;
@@ -111,12 +125,13 @@ export async function loadSnapshot() {
     pool.query('SELECT payload FROM tokens ORDER BY updated_at DESC LIMIT 1000'),
     pool.query('SELECT payload FROM bot_events ORDER BY created_at DESC LIMIT 100'),
     pool.query('SELECT payload FROM paper_trades ORDER BY created_at DESC LIMIT 500'),
-    pool.query('SELECT payload FROM bot_state WHERE id=1')
+    pool.query('SELECT payload FROM bot_state WHERE id=1'),
+    pool.query('SELECT id,mint,wallet,side,price_sol,sol_amount,observed_at FROM trade_observations ORDER BY observed_at DESC LIMIT 20000')
   ]);
-  return { tokens: tokens.rows.map(r=>r.payload), events: events.rows.map(r=>r.payload), trades: trades.rows.map(r=>r.payload), paper: state.rows[0]?.payload || null };
+  return { tokens: tokens.rows.map(r=>r.payload), events: events.rows.map(r=>r.payload), trades: trades.rows.map(r=>r.payload), paper: state.rows[0]?.payload || null, observations: observations.rows.reverse().map(r=>({id:r.id,mint:r.mint,wallet:r.wallet,side:r.side,priceSol:r.price_sol,solAmount:r.sol_amount,at:r.observed_at})) };
 }
 export async function saveToken(token) {
-  if (!ready || !token?.mint) return;
+  if (!token?.mint) return;
   pendingTokens.set(token.mint, token);
 }
 export async function saveEvent(event) {
