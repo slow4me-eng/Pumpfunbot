@@ -146,3 +146,12 @@ export async function savePaper(paper) {
   if (!ready) return;
   await pool.query('INSERT INTO bot_state(id,payload,updated_at) VALUES(1,$1,NOW()) ON CONFLICT(id) DO UPDATE SET payload=EXCLUDED.payload,updated_at=NOW()', [paper]);
 }
+
+export async function readReportData(startAt, endAt) {
+  if (!ready || !pool) return { available:false, reason:databaseError || 'Database is not connected', trades:[], events:[] };
+  const [trades, events] = await Promise.all([
+    pool.query('SELECT payload FROM paper_trades WHERE created_at >= $1 AND created_at < $2 ORDER BY created_at ASC', [startAt, endAt]),
+    pool.query('SELECT payload FROM bot_events WHERE created_at >= $1 AND created_at < $2 ORDER BY created_at ASC', [startAt, endAt])
+  ]);
+  return { available:true, trades:trades.rows.map(r=>r.payload), events:events.rows.map(r=>r.payload) };
+}
