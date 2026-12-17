@@ -2,16 +2,46 @@ import { researchContext } from './research-playbook.js';
 const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
 const finite = n => Number.isFinite(Number(n)) ? Number(n) : null;
 
-function researchAgent(tokens) {
+function graduationScoutAgent(tokens) {
+  // Early-migration scout: rank observable pre-migration clues without pretending
+  // that migration or profitable exits can be predicted with certainty.
   const ranked = [...tokens].map(t => {
-    const buys = Number(t.buyCount || 0), sells = Number(t.sellCount || 0);
-    const volume = Number(t.volumeSol || 0);
-    const pricePoints = t.priceHistory?.length || 0;
-    const pressure = (buys + 1) / (sells + 1);
-    const score = clamp(Number(t.score || 0) + Math.min(15, volume * 2) + Math.min(10, Math.max(0, pressure - 1) * 5), 0, 100);
-    return { mint:t.mint, name:t.name, score:Math.round(score), buys, sells, volumeSol:Number(volume.toFixed(4)), pricePoints, buyPressure:Number(pressure.toFixed(2)) };
-  }).sort((a,b)=>b.score-a.score).slice(0,5);
-  return { name:'Research Agent', status:tokens.length?'active':'waiting_for_data', summary:tokens.length? 'Ranked current-session launches using observed activity, volume and price-history depth.':'No token observations yet.', findings:ranked, playbook:researchContext(), limitations:['Current-session data only','No historical launch archive','Research playbook is hypotheses, not a trained predictive model'] };
+    const h=(t.priceHistory||[]).filter(x=>Number.isFinite(Date.parse(x.at))&&finite(x.priceSol)>0);
+    const buys=Number(t.buyCount||0), sells=Number(t.sellCount||0);
+    const buySol=h.filter(x=>x.side==='buy').reduce((n,x)=>n+(finite(x.solAmount)||0),0);
+    const sellSol=h.filter(x=>x.side==='sell').reduce((n,x)=>n+(finite(x.solAmount)||0),0);
+    const pressure=(buys+1)/(sells+1);
+    const first=h.length?finite(h[0].priceSol):null, last=finite(t.lastPriceSol);
+    const momentum=first&&last&&first>0?(last/first-1)*100:null;
+    const ageSec=t.createdAt?Math.max(0,(Date.now()-Date.parse(t.createdAt))/1000):null;
+    const span=h.length>1?(Date.parse(h.at(-1).at)-Date.parse(h[0].at))/1000:0;
+    let score=0; const clues=[]; const risks=[];
+    if(h.length>=8&&span>=20){score+=15;clues.push('time-spread trade sample');}
+    if(momentum!==null&&momentum>=2&&momentum<=15){score+=15;clues.push('positive but not extreme momentum');}
+    if(pressure>=1.8){score+=15;clues.push('buy-count pressure');}
+    if(buySol>sellSol&&buySol+sellSol>=0.08){score+=15;clues.push('positive observed SOL flow');}
+    if(buys>=8){score+=10;clues.push('multiple observed buyers');}
+    if(Number(t.virtualSolReserves)>0){score+=10;clues.push('bonding-curve reserve data available');}
+    if(Number(t.marketCapSol)>0){score+=5;clues.push('market-cap snapshot available');}
+    if(sells>buys){score-=20;risks.push('sell count exceeds buy count');}
+    if(sellSol>buySol){score-=20;risks.push('negative observed SOL flow');}
+    if(momentum!==null&&momentum>25){score-=10;risks.push('already extended; chase risk');}
+    const dataGaps=[];
+    if(!t.creator)dataGaps.push('creator identity missing');
+    dataGaps.push('creator launch history and linked-wallet graph unavailable');
+    dataGaps.push('exact bonding-curve completion percentage and migration event not verified');
+    dataGaps.push('post-entry executable slippage not measured');
+    return {mint:t.mint,name:t.name,scoutScore:clamp(Math.round(score),0,100),
+      label:score>=60?'PRIORITY_OBSERVE':score>=35?'WATCH':'PASS_FOR_NOW',
+      ageSeconds:ageSec===null?null:Math.round(ageSec),samples:h.length,sampleSpanSeconds:Math.round(span),
+      momentumPct:momentum===null?null:Number(momentum.toFixed(2)),buyPressure:Number(pressure.toFixed(2)),
+      netObservedFlowSol:Number((buySol-sellSol).toFixed(4)),marketCapSol:t.marketCapSol??null,
+      virtualSolReserves:t.virtualSolReserves??null,clues,risks,dataGaps};
+  }).sort((a,b)=>b.scoutScore-a.scoutScore).slice(0,12);
+  return {name:'Graduation & Migration Scout',status:tokens.length?'active':'waiting_for_data',
+    summary:ranked.filter(x=>x.label==='PRIORITY_OBSERVE').length+' high-priority observation candidates; score ranks observable clues, not a calibrated migration probability.',
+    findings:ranked,method:'Ranks early time-spread activity, moderate momentum, buy pressure, net observed SOL flow and available bonding-curve snapshots. Migration and profitable exit are separate outcomes.',
+    limitations:['No 100% prediction is possible','Creator/deployer history and linked-wallet graph are not currently available in the feed','Reserve snapshots do not establish exact migration probability','Scout is advisory only and does not change paper-entry rules']};
 }
 
 function traderAgent(tokens) {
@@ -87,7 +117,7 @@ function walletAgent(wallets) {
 }
 
 export function runAgentCycle({tokens=[],wallets=new Map(),paper={},research={}}={}) {
-  const researchReport=researchAgent(tokens);
+  const researchReport=graduationScoutAgent(tokens);
   const traderReport=traderAgent(tokens);
   const riskReport=riskAgent(tokens,paper);
   const trendReport=trendAgent(tokens);
