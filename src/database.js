@@ -16,7 +16,7 @@ export function databaseStatus() {
   let hostType = 'not-configured';
   try {
     const host = new URL(process.env.DATABASE_URL).hostname;
-    hostType = /\.internal$/i.test(host) ? 'render-internal' : 'external-or-custom';
+    hostType = (/\.internal$/i.test(host) || /^dpg-[a-z0-9]+-[a-z]$/i.test(host)) ? 'render-internal' : 'external-or-custom';
   } catch {
     if (process.env.DATABASE_URL) hostType = 'configured-unparseable';
   }
