@@ -7,6 +7,8 @@ let flushTimer = null;
 const pendingTokens = new Map();
 let flushInProgress = false;
 let lastFlushErrorAt = 0;
+const pendingObservations = [];
+let observationFlushInProgress = false;
 
 export function databaseStatus() {
   let hostType = 'not-configured';
@@ -46,12 +48,15 @@ export async function initDatabase() {
     CREATE TABLE IF NOT EXISTS paper_trades (
       id TEXT PRIMARY KEY, mint TEXT NOT NULL, side TEXT NOT NULL, payload JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    CREATE TABLE IF NOT EXISTS trade_observations (id TEXT PRIMARY KEY, mint TEXT NOT NULL, wallet TEXT, side TEXT NOT NULL, price_sol DOUBLE PRECISION, sol_amount DOUBLE PRECISION, observed_at TIMESTAMPTZ NOT NULL);
+    CREATE INDEX IF NOT EXISTS trade_observations_mint_time_idx ON trade_observations(mint, observed_at DESC);
+    CREATE INDEX IF NOT EXISTS trade_observations_wallet_time_idx ON trade_observations(wallet, observed_at DESC);
     CREATE TABLE IF NOT EXISTS bot_state (
       id INTEGER PRIMARY KEY CHECK (id = 1), payload JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
   `);
   ready = true;
-  flushTimer = setInterval(flushTokenWrites, 1000);
+  flushTimer = setInterval(() => { flushTokenWrites(); flushObservations(); }, 1000);
   flushTimer.unref?.();
   return true;
 }
@@ -83,6 +88,23 @@ async function flushTokenWrites() {
   }
 }
 
+async function flushObservations() {
+  if (!ready || observationFlushInProgress || pendingObservations.length === 0) return;
+  observationFlushInProgress = true;
+  const batch = pendingObservations.splice(0, 500);
+  try {
+    await pool.query('INSERT INTO trade_observations(id,mint,wallet,side,price_sol,sol_amount,observed_at) SELECT * FROM unnest($1::text[],$2::text[],$3::text[],$4::text[],$5::float8[],$6::float8[],$7::timestamptz[]) ON CONFLICT(id) DO NOTHING', [batch.map(x=>x.id),batch.map(x=>x.mint),batch.map(x=>x.wallet),batch.map(x=>x.side),batch.map(x=>x.priceSol),batch.map(x=>x.solAmount),batch.map(x=>x.at)]);
+  } catch (error) {
+    pendingObservations.unshift(...batch);
+    const now = Date.now();
+    if (now - lastFlushErrorAt > 60000) { console.error('PostgreSQL trade-observation batch failed; writes queued for retry:', error.message); lastFlushErrorAt = now; }
+  } finally { observationFlushInProgress = false; }
+}
+
+export function saveObservation(observation) {
+  if (!ready || !observation?.id || !observation?.mint) return;
+  if (pendingObservations.length < 10000) pendingObservations.push(observation);
+}
 export async function loadSnapshot() {
   if (!ready) return null;
   const [tokens, events, trades, state] = await Promise.all([
