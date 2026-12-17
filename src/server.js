@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { initDatabase, loadSnapshot, saveToken, saveEvent, saveTrade, savePaper, databaseStatus } from './database.js';
 import { inspectOnChain, analyseToken } from './providers.js';
+import { runAgentCycle } from './agents.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -16,6 +17,8 @@ const MAX_TOKENS = Math.max(50, Math.min(1000, Number(process.env.MAX_TOKENS || 
 const STARTING_SOL = Math.max(0.1, Number(process.env.PAPER_STARTING_SOL || 10));
 
 const watchedMints = new Set();
+const observedWallets = new Map();
+let agentReport = { updatedAt:null, cycleMinutes:4, mode:'paper-only', agents:[] };
 const MAX_WATCHED_MINTS = Math.max(100, Math.min(5000, Number(process.env.MAX_WATCHED_MINTS || 4000)));
 
 const state = {
@@ -133,6 +136,20 @@ function autoPaperEvaluate(token) {
   saveTrade(trade).catch(err=>console.error('DB trade save failed:',err.message));
   savePaper(state.paper).catch(err=>console.error('DB paper save failed:',err.message));
 }
+function observeWallet(raw, token) {
+  const wallet = raw.traderPublicKey || raw.user || raw.owner;
+  if (typeof wallet !== 'string' || wallet.length < 20) return;
+  const side = String(raw.txType || raw.side || '').toLowerCase();
+  const row = observedWallets.get(wallet) || { wallet, trades:0, buys:0, sells:0, tokens:new Set(), firstSeenAt:new Date().toISOString(), lastSeenAt:null };
+  row.trades++;
+  if (side === 'buy') row.buys++;
+  if (side === 'sell') row.sells++;
+  if (token?.mint) row.tokens.add(token.mint);
+  row.lastSeenAt = new Date().toISOString();
+  observedWallets.set(wallet,row);
+  if (observedWallets.size > 500) observedWallets.delete(observedWallets.keys().next().value);
+}
+
 function upsertToken(raw, type = 'new') {
   const token = cleanToken(raw);
   if (!token) return;
@@ -168,7 +185,7 @@ function upsertToken(raw, type = 'new') {
   merged.reasons = analysis.reasons;
   merged.updatedAt = new Date().toISOString();
   state.tokens.set(merged.mint, merged);
-  if (type === 'trade') autoPaperEvaluate(merged);
+  if (type === 'trade') { observeWallet(raw, merged); autoPaperEvaluate(merged); }
   saveToken(merged).catch(err => console.error('DB token save failed:', err.message));
   if (state.tokens.size > MAX_TOKENS) {
     const oldest = [...state.tokens.values()].sort((a,b) => a.updatedAt.localeCompare(b.updatedAt))[0];
@@ -426,6 +443,12 @@ function runStrategyResearch(){
   }
 }
 setTimeout(()=>{runStrategyResearch();setInterval(runStrategyResearch,4*60*1000);},15000);
+function runAgents(){
+  agentReport = runAgentCycle({ tokens:[...state.tokens.values()], wallets:observedWallets, paper:state.paper, research:researchState });
+  logEvent('agent_cycle','Five-agent review completed',{agents:agentReport.agents.map(a=>({name:a.name,status:a.status,summary:a.summary}))});
+}
+setTimeout(()=>{runAgents();setInterval(runAgents,4*60*1000);},20000);
+app.get('/api/agents',(_req,res)=>res.json(agentReport));
 app.get('/api/lab', (_req,res) => {
  const tokens=[...state.tokens.values()];
  const samples=tokens.reduce((n,t)=>n+(t.priceHistory?.length||0),0);
