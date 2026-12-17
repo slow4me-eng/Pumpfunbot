@@ -3,7 +3,7 @@ import express from 'express';
 import WebSocket from 'ws';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { initDatabase, loadSnapshot, saveToken, saveEvent, saveTrade, savePaper, databaseStatus } from './database.js';
+import { initDatabase, loadSnapshot, saveToken, saveEvent, saveTrade, savePaper, saveObservation, databaseStatus } from './database.js';
 import { inspectOnChain, analyseToken } from './providers.js';
 import { runAgentCycle } from './agents.js';
 import { researchContext } from './research-playbook.js';
@@ -170,6 +170,7 @@ function upsertToken(raw, type = 'new') {
     const isSell = String(raw.txType || raw.side || '').toLowerCase() === 'sell';
     if (isBuy) merged.buyCount++;
     if (isSell) merged.sellCount++;
+    saveObservation({ id:crypto.randomUUID(), mint:merged.mint, wallet:raw.traderPublicKey || raw.user || raw.owner || null, side:isBuy?'buy':isSell?'sell':'unknown', priceSol:num(raw.priceSol) || null, solAmount:num(raw.solAmount) || num(raw.amountSol) || 0, at:new Date().toISOString() });
     merged.volumeSol += num(raw.solAmount) || num(raw.amountSol) || 0;
     merged.lastTradeAt = new Date().toISOString();
     const solAmount = num(raw.solAmount);
