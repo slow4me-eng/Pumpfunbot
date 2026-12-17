@@ -2,7 +2,7 @@
 // These are hypotheses and defensive filters, not claims of profitability.
 // Sources are recorded for provenance; the bot must validate them on its own forward data.
 export const RESEARCH_PLAYBOOK = {
-  version: 1,
+  version: 2,
   updatedAt: '2026-12-17',
   principles: [
     {id:'base-rate',title:'Respect the launch base rate',rule:'Do not treat graduation or large upside as the default outcome. Require evidence before entry.',botAction:'Use a reject/observe-first funnel; score confidence separately from upside.',evidence:'A 2026 launch-forensics preprint estimated about 1.15% graduation and about 2.4 in 10,000 launches reaching a $1M peak; estimates depend on cohort and peak definition.'},
@@ -18,6 +18,11 @@ export const RESEARCH_PLAYBOOK = {
     {id:'real-pool-liquidity',title:'Verify real pool depth after migration',rule:'A displayed market cap or graduation event can be misleading when a small number of wallets control most supply or the migrated pool has little SOL depth.',botAction:'After migration, read actual pool reserves, LP state, creator/early-wallet holdings and executable slippage. Block entries when pool depth cannot support the intended paper order.',evidence:'Pumpdata reports a growing share of graduates bought almost entirely at launch; many such pools later had under 1 SOL while launchers retained most supply. https://pumpdata.fun/research/pump-fun-graduates-bought-at-launch'},
     {id:'social-proof-caution',title:'Treat social links as context, not proof of demand',rule:'Telegram or other social presence can correlate with graduation but can be manufactured and is not a standalone buy signal.',botAction:'Store channel presence and age only as weak context; require independently observed buyers, sustained net SOL inflow and non-concentrated ownership.',evidence:'A 2026 survival study found higher graduation rates among launches advertising social channels, but association does not establish organic community or causal lift. https://arxiv.org/abs/2607.02823'},
     {id:'execution-friction',title:'Model realistic fills and costs',rule:'A signal is not profitable unless its fills survive fees, slippage, latency and failed transactions.',botAction:'Store quote/observed price, decision time, next executable trade, adverse excursion and fee assumptions; run sensitivity tests.',evidence:'Backtests based on idealized prices can overstate performance, particularly in thin, fast markets.'}
+    {id:'bonding-curve-mechanics',title:'Model the actual bonding curve, not market-cap headlines',rule:'Every buy and sell changes virtual reserves and therefore price impact; market cap is not executable liquidity.',botAction:'Store reserve snapshots and calculate size-specific quote impact for every simulated entry and exit. Never fill at the last displayed price when the intended order would move the curve.',evidence:'Pump.fun documents a constant-product bonding curve with price determined by virtual reserves; migration closes the curve and moves liquidity to the canonical PumpSwap pool. https://pump.fun/docs/bonding-curve'},
+    {id:'creator-fee-economics',title:'Treat creator fees as a revenue model, not free profit',rule:'Creator fees are earned only when eligible trading occurs; they do not guarantee net income or justify manufacturing volume.',botAction:'For any coin-development concept, estimate fee revenue by lifecycle venue and current fee regime, then subtract creation account rent, network/priority fees, migration costs where applicable, infrastructure, data and marketing. Track actual creator-fee receipts separately from token price P&L.',evidence:'Pump.fun fee documentation updated 7 December 2026 lists no platform creation fee, a 0.015 SOL graduation fee, and a 0.300% creator fee on bonding-curve trades for SOL/USDC pairs; PumpSwap canonical pool creator rates are tiered. Verify live schedule at launch. https://pump.fun/docs/fees'},
+    {id:'launch-studio-unit-economics',title:'Do not mass-launch without an audited break-even model',rule:'A launch portfolio can lose money even when a few tokens graduate; count every failed launch and every cost.',botAction:'Run a launch-cost simulator and paper cohort first. Report cost per launch, creator-fee receipts, net SOL, graduation rate, median lifetime volume, concentration, and worst-case drawdown. No automated launch until the user separately authorises a bounded test.',evidence:'The 2026 large-scale Pump.fun manipulation study documents automated wash trading, creator obfuscation, coordinated sells, copycats and social manipulation. https://arxiv.org/abs/2609.10246'},
+    {id:'official-api-scope',title:'Use official read APIs for wallet and creator intelligence',rule:'Public profile, graph, leaderboard and position data can improve context but do not establish future profitability.',botAction:'Optionally integrate the official Pump.fun developer API server-side; respect granted scopes, 2 requests/second default limit and daily quota. Keep keys server-side; cache and record provenance.',evidence:'Pump.fun developer API docs describe read-only profiles, graph, content, leaderboard and positions endpoints, with default 2 requests/second and 50,000 requests per UTC day. https://docs.pump.fun/'},
+    {id:'graduation-is-not-profit',title:'Separate graduation prediction from profitable trading',rule:'A coin graduating is a lifecycle milestone, not proof that a buyer at the observed signal can exit profitably.',botAction:'Train separate labels for graduation, survival, forward return and executable net return. Never use graduation accuracy as a substitute for strategy expectancy.',evidence:'A 2026 Pump.fun prediction study models graduation probability separately from structural and behavioral variables; a separate 2026 manipulation study documents misleading apparent wins and coordinated flows. https://arxiv.org/abs/2602.14860'},
   ],
   experiments: [
     {id:'delayed-confirmation',name:'Delayed momentum confirmation',entry:'8+ trades over >=20 seconds; momentum +2% to +12%; buy/sell count ratio >=1.8; observed sample volume >=0.08 SOL.',exit:'Compare fixed 8%, 12%, 15% targets; 6%, 10%, 12% stops; 2, 5, 10 minute timeouts.',status:'research_only'},
@@ -26,6 +31,9 @@ export const RESEARCH_PLAYBOOK = {
     {id:'deployer-quality',name:'Deployer track-record cohort',entry:'Compare first-time deployers with repeat deployers using only launches observed before the current launch; separate first, 2-5, 6-20, 21-100 and 100+ cohorts.',exit:'Score graduation separately from forward return; evaluate 5m-to-1h and 1h-to-24h return net of costs.',status:'blocked_missing_deployer_history'},
     {id:'survival-curve',name:'Age-matched survival and flow decay',entry:'At 30s, 1m and 5m, require new independent buyers and positive net SOL flow versus tokens of the same age; avoid signals based on raw cumulative volume.',exit:'Measure trade survival and forward returns at 15m, 1h and 24h; treat no-trade as illiquid, not a zero-volatility win.',status:'blocked_missing_persistent_age_buckets'},
     {id:'post-migration-pool-depth',name:'Post-migration real-liquidity validation',entry:'Only after migration; require pool reserves, executable slippage estimate and creator/early-holder concentration checks before simulating an entry.',exit:'Use pool-reserve-aware fills and measure actual post-migration price path; never substitute market cap for liquidity.',status:'blocked_missing_pool_reserve_data'},
+    {id:'creator-fee-break-even',name:'Creator-fee revenue break-even simulator',entry:'Paper-only: apply the current fee schedule to observed eligible volume by venue and lifecycle; include all creation, account, network, migration, priority, data and operating costs.',exit:'Report gross creator fees, net SOL, volume required to break even, and sensitivity to fee changes. Do not infer creator fee receipts from token price or market cap.',status:'blocked_missing_creator_fee_receipt_and_cost_data'},
+    {id:'curve-aware-fill',name:'Reserve-aware bonding-curve execution replay',entry:'Reconstruct each trade from reserve state and calculate the quote for a fixed SOL order at decision time.',exit:'Compare last-price fills with reserve-aware executable fills; include fee, slippage, latency and failed transaction scenarios.',status:'blocked_missing_reserve_snapshots'},
+    {id:'creator-launch-cohort',name:'Creator business cohort analysis',entry:'Group creators by prior launch count and pre-launch observable history; never use future launches in the features.',exit:'Measure total creator fees and costs across all launches per creator, median net outcome and repeat-launch decay.',status:'blocked_missing_creator_fee_and_deployer_archive'},
     {id:'post-migration',name:'Post-migration continuation',entry:'Do not buy the migration event. Wait for post-migration price discovery, non-concentrated flow and a second confirmation window.',exit:'Compare volatility-aware stops and timeouts with pool-aware slippage.',status:'blocked_missing_pool_data'}
   ],
   guardrails: [
@@ -35,7 +43,10 @@ export const RESEARCH_PLAYBOOK = {
     'Report median return, win rate, expectancy, profit factor, max drawdown, tail loss, sample count and per-regime performance.',
     'Use chronological splits by token launch time; keep all observations for a token in one split to prevent leakage.',
     'Mark missing creator, holder, bundle, wallet-link and pool data as unknown, never as safe.',
-    'Persist raw observations and decisions so results survive redeploys.'
+    'Persist raw observations and decisions so results survive redeploys.',
+    'Keep graduation, creator-fee revenue, token-holder trading P&L and business-level net profit as separate accounting measures.',
+    'No wash trading, fake volume, coordinated buys/sells, deceptive social proof, hidden insider allocations or market manipulation.',
+    'No token creation, wallet signing, live trading or spending without separate explicit authorisation and a hard budget.'
   ]
 };
 
@@ -44,6 +55,14 @@ export function researchContext() {
     version: RESEARCH_PLAYBOOK.version,
     principles: RESEARCH_PLAYBOOK.principles,
     experiments: RESEARCH_PLAYBOOK.experiments,
-    guardrails: RESEARCH_PLAYBOOK.guardrails
+    guardrails: RESEARCH_PLAYBOOK.guardrails,
+    sourceRegister: [
+      {name:'Pump.fun official fees',url:'https://pump.fun/docs/fees',checkedAt:'2026-12-17'},
+      {name:'Pump.fun bonding curve documentation',url:'https://pump.fun/docs/bonding-curve',checkedAt:'2026-12-17'},
+      {name:'Pump.fun developer API',url:'https://docs.pump.fun/',checkedAt:'2026-12-17'},
+      {name:'Meme Coin Factories (ACM CCS 2026)',url:'https://arxiv.org/abs/2609.10246',checkedAt:'2026-12-17'},
+      {name:'Predicting the success of new crypto-tokens: The Pump.fun case',url:'https://arxiv.org/abs/2602.14860',checkedAt:'2026-12-17'},
+      {name:'Early-Buyer Groups and Fast-Wallet Teams',url:'https://arxiv.org/abs/2610.39458',checkedAt:'2026-12-17'}
+    ]
   };
 }
