@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { initDatabase, loadSnapshot, saveToken, saveEvent, saveTrade, savePaper, databaseStatus } from './database.js';
 import { inspectOnChain, analyseToken } from './providers.js';
 import { runAgentCycle } from './agents.js';
+import { researchContext } from './research-playbook.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -449,6 +450,7 @@ function runAgents(){
 }
 setTimeout(()=>{runAgents();setInterval(runAgents,4*60*1000);},20000);
 app.get('/api/agents',(_req,res)=>res.json(agentReport));
+app.get('/api/research-playbook',(_req,res)=>res.json(researchContext()));
 app.get('/api/lab', (_req,res) => {
  const tokens=[...state.tokens.values()];
  const samples=tokens.reduce((n,t)=>n+(t.priceHistory?.length||0),0);
