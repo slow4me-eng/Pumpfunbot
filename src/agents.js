@@ -1,3 +1,4 @@
+import { researchContext } from './research-playbook.js';
 const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
 const finite = n => Number.isFinite(Number(n)) ? Number(n) : null;
 
@@ -10,7 +11,7 @@ function researchAgent(tokens) {
     const score = clamp(Number(t.score || 0) + Math.min(15, volume * 2) + Math.min(10, Math.max(0, pressure - 1) * 5), 0, 100);
     return { mint:t.mint, name:t.name, score:Math.round(score), buys, sells, volumeSol:Number(volume.toFixed(4)), pricePoints, buyPressure:Number(pressure.toFixed(2)) };
   }).sort((a,b)=>b.score-a.score).slice(0,5);
-  return { name:'Research Agent', status:tokens.length?'active':'waiting_for_data', summary:tokens.length? 'Ranked current-session launches using observed activity, volume and price-history depth.':'No token observations yet.', findings:ranked, limitations:['Current-session data only','No historical launch archive'] };
+  return { name:'Research Agent', status:tokens.length?'active':'waiting_for_data', summary:tokens.length? 'Ranked current-session launches using observed activity, volume and price-history depth.':'No token observations yet.', findings:ranked, playbook:researchContext(), limitations:['Current-session data only','No historical launch archive','Research playbook is hypotheses, not a trained predictive model'] };
 }
 
 function traderAgent(tokens) {
@@ -29,7 +30,7 @@ function traderAgent(tokens) {
     signals.push({mint:t.mint,name:t.name,decision:pass?'PAPER_WATCH':'NO_ENTRY',momentumPct:Number(momentum.toFixed(2)),buyPressure:Number(pressure.toFixed(2)),windowVolumeSol:Number(volume.toFixed(4)),samples:h.length});
   }
   signals.sort((a,b)=>(b.momentumPct||0)-(a.momentumPct||0));
-  return {name:'Trader Agent',status:signals.length?'active':'waiting_for_samples',summary:signals.length?signals.filter(x=>x.decision==='PAPER_WATCH').length+' setups meet the current paper-entry filter.':'Insufficient time-spread trade samples for entry evaluation.',findings:signals.slice(0,8),limitations:['Signals are observations, not orders','No live execution or wallet signing']};
+  return {name:'Trader Agent',status:signals.length?'active':'waiting_for_samples',summary:signals.length?signals.filter(x=>x.decision==='PAPER_WATCH').length+' setups meet the current paper-entry filter.':'Insufficient time-spread trade samples for entry evaluation.',findings:signals.slice(0,8),experiments:researchContext().experiments,limitations:['Signals are observations, not orders','No live execution or wallet signing','Current feed lacks reliable wallet-link, creator concentration and pool-level slippage features']};
 }
 
 function riskAgent(tokens, paper) {
@@ -61,7 +62,7 @@ export function runAgentCycle({tokens=[],wallets=new Map(),paper={},research={}}
     status:'active',
     summary:eligible.length?'Review '+eligible.length+' paper-watch setup(s); no strategy activation until independent validation.':'No setup currently clears the paper-watch filter; continue collecting observations.',
     decision:eligible.length?'REVIEW_PAPER_CANDIDATES':'CONTINUE_OBSERVATION',
-    guardrails:['Paper mode only','No wallet signing or real-money orders','No automatic strategy changes','Require out-of-sample validation before promoting a strategy'],
+    guardrails:researchContext().guardrails,
     researchStatus:research.status||'not_started',
     candidate:research.candidate||null
   };
