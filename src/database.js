@@ -26,7 +26,7 @@ export function databaseStatus() {
 export async function initDatabase() {
   if (!process.env.DATABASE_URL) return false;
   let internal = false;
-  try { internal = /\\.internal$/i.test(new URL(process.env.DATABASE_URL).hostname); } catch {}
+  try { internal = /\.internal$/i.test(new URL(process.env.DATABASE_URL).hostname); } catch {}
   pool = new Pool({
     connectionString: process.env.DATABASE_URL,
     // Render private-network URLs do not require TLS; external URLs do.
@@ -121,7 +121,7 @@ export function saveObservation(observation) {
 }
 export async function loadSnapshot() {
   if (!ready) return null;
-  const [tokens, events, trades, state] = await Promise.all([
+  const [tokens, events, trades, state, observations] = await Promise.all([
     pool.query('SELECT payload FROM tokens ORDER BY updated_at DESC LIMIT 1000'),
     pool.query('SELECT payload FROM bot_events ORDER BY created_at DESC LIMIT 100'),
     pool.query('SELECT payload FROM paper_trades ORDER BY created_at DESC LIMIT 500'),
