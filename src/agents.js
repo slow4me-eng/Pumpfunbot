@@ -33,6 +33,41 @@ function traderAgent(tokens) {
   return {name:'Trader Agent',status:signals.length?'active':'waiting_for_samples',summary:signals.length?signals.filter(x=>x.decision==='PAPER_WATCH').length+' setups meet the current paper-entry filter.':'Insufficient time-spread trade samples for entry evaluation.',findings:signals.slice(0,8),experiments:researchContext().experiments,limitations:['Signals are observations, not orders','No live execution or wallet signing','Current feed lacks reliable wallet-link, creator concentration and pool-level slippage features']};
 }
 
+
+function trendAgent(tokens) {
+  const now=Date.now();
+  const windows=[30,60,300];
+  const metrics=(t,seconds)=>{
+    const h=(t.priceHistory||[]).filter(x=>Number.isFinite(Date.parse(x.at))&&finite(x.priceSol)>0&&now-Date.parse(x.at)<=seconds*1000);
+    if(h.length<3) return {samples:h.length,returnPct:null,buyPressure:null,netFlowSol:null};
+    const first=finite(h[0].priceSol),last=finite(h.at(-1).priceSol);
+    const buys=h.filter(x=>x.side==='buy'),sells=h.filter(x=>x.side==='sell');
+    const buySol=buys.reduce((n,x)=>n+(finite(x.solAmount)||0),0);
+    const sellSol=sells.reduce((n,x)=>n+(finite(x.solAmount)||0),0);
+    return {samples:h.length,returnPct:first>0?Number(((last/first-1)*100).toFixed(2)):null,buyPressure:Number(((buys.length+1)/(sells.length+1)).toFixed(2)),netFlowSol:Number((buySol-sellSol).toFixed(4))};
+  };
+  const rows=[];
+  for(const t of tokens){
+    const m30=metrics(t,30),m60=metrics(t,60),m300=metrics(t,300);
+    if(m60.samples<5) continue;
+    const valid=[m30,m60,m300].filter(x=>x.returnPct!==null);
+    const aligned=valid.length>=2&&valid.every(x=>x.returnPct>0);
+    const negative=valid.length>=2&&valid.every(x=>x.returnPct<0);
+    const flow=m60.netFlowSol??0,pressure=m60.buyPressure??1;
+    const bullish=aligned&&flow>0&&pressure>1.15;
+    const bearish=negative&&(flow<0||pressure<0.9);
+    const label=bullish?'UPTREND':bearish?'DOWNTREND':'MIXED';
+    const sampleScore=clamp(Math.round((m60.samples/12)*40),0,40);
+    const agreementScore=aligned||negative?30:10;
+    const flowScore=flow>0&&pressure>1.15?30:flow<0&&pressure<0.9?0:10;
+    const confidence=clamp(sampleScore+agreementScore+flowScore,0,100);
+    rows.push({mint:t.mint,name:t.name,trend:label,confidence,return30sPct:m30.returnPct,return1mPct:m60.returnPct,return5mPct:m300.returnPct,buyPressure1m:m60.buyPressure,netFlow1mSol:m60.netFlowSol,samples1m:m60.samples,warning:label==='UPTREND'&&m300.samples<5?'Short-lived trend; 5-minute confirmation unavailable':null});
+  }
+  rows.sort((a,b)=>b.confidence-a.confidence);
+  const up=rows.filter(x=>x.trend==='UPTREND').length,down=rows.filter(x=>x.trend==='DOWNTREND').length;
+  return {name:'Trend Intelligence Agent',status:rows.length?'active':'waiting_for_samples',summary:rows.length?up+' uptrends, '+down+' downtrends and '+(rows.length-up-down)+' mixed trends detected from rolling trade windows.':'Not enough time-spread price samples to classify trends.',findings:rows.slice(0,12),method:'30s/1m/5m returns, rolling buy/sell pressure and observed SOL net flow. Confidence measures data agreement, not probability of profit.',limitations:['Only current in-memory price history is used','A one-second sampled price series is not an executable quote','Wallet independence, linked buyers, reserves and slippage are not yet included','Trend labels are descriptive and must not trigger trades alone']};
+}
+
 function riskAgent(tokens, paper) {
   const flags=[];
   for(const t of tokens){
@@ -55,16 +90,19 @@ export function runAgentCycle({tokens=[],wallets=new Map(),paper={},research={}}
   const researchReport=researchAgent(tokens);
   const traderReport=traderAgent(tokens);
   const riskReport=riskAgent(tokens,paper);
+  const trendReport=trendAgent(tokens);
   const walletReport=walletAgent(wallets);
   const eligible=traderReport.findings.filter(x=>x.decision==='PAPER_WATCH');
+  const strongTrends=trendReport.findings.filter(x=>x.trend==='UPTREND'&&x.confidence>=65);
   const director={
     name:'Strategy Director',
     status:'active',
-    summary:eligible.length?'Review '+eligible.length+' paper-watch setup(s); no strategy activation until independent validation.':'No setup currently clears the paper-watch filter; continue collecting observations.',
-    decision:eligible.length?'REVIEW_PAPER_CANDIDATES':'CONTINUE_OBSERVATION',
+    summary:eligible.length?'Review '+eligible.length+' paper-watch setup(s); '+strongTrends.length+' show aligned upward trends. No strategy activation until independent validation.':strongTrends.length?strongTrends.length+' upward trends detected, but no setup clears the entry filter; continue observing.':'No validated setup; continue observing market trends.',
+    decision:eligible.length?'REVIEW_PAPER_CANDIDATES':strongTrends.length?'MONITOR_UPTRENDS':'CONTINUE_OBSERVATION',
+    trendSummary:{uptrends:strongTrends.length,top:strongTrends.slice(0,5)},
     guardrails:researchContext().guardrails,
     researchStatus:research.status||'not_started',
     candidate:research.candidate||null
   };
-  return {updatedAt:new Date().toISOString(),cycleMinutes:4,agents:[researchReport,traderReport,riskReport,walletReport,director],mode:'paper-only'};
+  return {updatedAt:new Date().toISOString(),cycleMinutes:4,agents:[researchReport,traderReport,trendReport,riskReport,walletReport,director],mode:'paper-only'};
 }
