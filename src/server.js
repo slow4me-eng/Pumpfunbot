@@ -482,8 +482,45 @@ initDatabase().then(async connected => {
   if (!connected) { console.warn('DATABASE_URL not configured; data will remain in memory only.'); return; }
   const snapshot = await loadSnapshot();
   for (const token of snapshot?.tokens || []) state.tokens.set(token.mint, token);
+  for (const observation of snapshot?.observations || []) {
+    const token = state.tokens.get(observation.mint);
+    if (!token || !observation.priceSol || observation.priceSol <= 0) continue;
+    token.priceHistory ||= [];
+    token.priceHistory.push({at:new Date(observation.at).toISOString(),priceSol:Number(observation.priceSol),side:observation.side,solAmount:Number(observation.solAmount)||0});
+    if (observation.wallet) {
+      const wallet = observation.wallet;
+      const row = observedWallets.get(wallet) || {wallet,trades:0,buys:0,sells:0,tokens:new Set(),firstSeenAt:new Date(observation.at).toISOString(),lastSeenAt:null};
+      row.trades++; if(observation.side==='buy') row.buys++; if(observation.side==='sell') row.sells++;
+      row.tokens.add(observation.mint); row.lastSeenAt=new Date(observation.at).toISOString(); observedWallets.set(wallet,row);
+    }
+  }
+  for (const token of state.tokens.values()) if(token.priceHistory?.length>2000) token.priceHistory=token.priceHistory.slice(-2000);
   state.events = snapshot?.events || [];
   state.trades = snapshot?.trades || [];
   if (snapshot?.paper) state.paper = { ...state.paper, ...snapshot.paper, auto:{...state.paper.auto,...(snapshot.paper.auto||{}),enabled:false} };
   logEvent('database', 'PostgreSQL connected; persisted state restored', { tokens:state.tokens.size, trades:state.trades.length });
-}).catch(error => { console.error('PostgreSQL initialization failed:', error.message); });
+}).catch(error => {
+  console.error('PostgreSQL initialization failed:', error.message);
+  // Retry automatically so a transient network or cold-start failure does not permanently disable persistence.
+  const retryDatabase = async () => {
+    try {
+      const connected = await initDatabase();
+      if (!connected) return;
+      const snapshot = await loadSnapshot();
+      for (const token of snapshot?.tokens || []) if (!state.tokens.has(token.mint)) state.tokens.set(token.mint, token);
+      for (const observation of snapshot?.observations || []) {
+        const token=state.tokens.get(observation.mint); if(!token||!observation.priceSol||observation.priceSol<=0) continue;
+        token.priceHistory ||= []; token.priceHistory.push({at:new Date(observation.at).toISOString(),priceSol:Number(observation.priceSol),side:observation.side,solAmount:Number(observation.solAmount)||0});
+        if(observation.wallet){const w=observation.wallet;const row=observedWallets.get(w)||{wallet:w,trades:0,buys:0,sells:0,tokens:new Set(),firstSeenAt:new Date(observation.at).toISOString(),lastSeenAt:null};row.trades++;if(observation.side==='buy')row.buys++;if(observation.side==='sell')row.sells++;row.tokens.add(observation.mint);row.lastSeenAt=new Date(observation.at).toISOString();observedWallets.set(w,row);}
+      }
+      for(const token of state.tokens.values()) if(token.priceHistory?.length>2000) token.priceHistory=token.priceHistory.slice(-2000);
+      state.events=snapshot?.events||state.events; state.trades=snapshot?.trades||state.trades;
+      if(snapshot?.paper) state.paper={...state.paper,...snapshot.paper,auto:{...state.paper.auto,...(snapshot.paper.auto||{}),enabled:false}};
+      logEvent('database','PostgreSQL connected after retry; persisted history restored',{tokens:state.tokens.size,observations:snapshot?.observations?.length||0});
+    } catch (retryError) {
+      console.error('PostgreSQL retry failed:',retryError.message);
+      setTimeout(retryDatabase,30000).unref?.();
+    }
+  };
+  setTimeout(retryDatabase,30000).unref?.();
+});
